@@ -51,7 +51,21 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private readonly ToolStripMenuItem _clipboardOnlyItem;
     private readonly ToolStripMenuItem _keepShortcutItem;
     private readonly System.Windows.Forms.Timer _timer;
-        public TrayApplicationContext()
+    private readonly SemaphoreSlim _scanGate = new(1, 1);
+    private readonly object _logLock = new();
+    private readonly Icon _phoneIcon;
+    private readonly Icon? _starIcon;
+    private readonly Bitmap _phoneMenuBitmap;
+    private readonly Bitmap? _starMenuBitmap;
+    private AppSettings _settings;
+    private string? _currentEndpoint;
+    private string? _currentSerial;
+    private string? _lastShortcutSerial;
+    private Process? _clipboardScrcpyProcess;
+    private bool _clipboardToggleUpdating;
+    private bool _isDisposed;
+
+    public TrayApplicationContext()
     {
         _appDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AdbBuddy");
         Directory.CreateDirectory(_appDirectory);
@@ -570,7 +584,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 shortcut.Arguments = $"\"{noConsoleScript}\" --serial \"{_currentSerial}\" --gamepad=uhid --no-audio --no-mouse-hover --keep-active --background-color=000";
                 shortcut.WorkingDirectory = scrcpyDirectory;
                 shortcut.Description = "Launch the currently discovered ADB wireless device in scrcpy.";
-                shortcut.IconLocation = $"{Path.Combine(Environment.SystemDirectory, "shell32.dll")},99";
+                shortcut.IconLocation = Path.Combine(Environment.SystemDirectory, "shell32.dll") + ",99";
                 shortcut.Save();
             }
             finally
