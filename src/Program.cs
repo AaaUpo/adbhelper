@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Runtime.InteropServices;
 using Microsoft.Win32;
 using System.Windows.Forms;
 
@@ -27,6 +28,7 @@ internal sealed class AppSettings
     public string ScrcpyPath { get; set; } = "";
     public bool AutoConnect { get; set; } = true;
     public bool StartWithWindows { get; set; } = false;
+    public bool KeepStartMenuShortcutUpdated { get; set; } = false;
 }
 
 internal sealed record DiscoveredAdbService(string Instance, string Ip, int Port)
@@ -42,14 +44,25 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private readonly string _settingsFile;
     private readonly string _logFile;
     private readonly NotifyIcon _trayIcon;
+    private readonly ContextMenuStrip _contextMenu;
     private readonly ToolStripMenuItem _statusItem;
     private readonly ToolStripMenuItem _autoConnectItem;
     private readonly ToolStripMenuItem _startupItem;
+    private readonly ToolStripMenuItem _clipboardOnlyItem;
+    private readonly ToolStripMenuItem _keepShortcutItem;
     private readonly System.Windows.Forms.Timer _timer;
+    private readonly SemaphoreSlim _scanGate = new(1, 1);
+    private readonly object _logLock = new();
+    private readonly Icon _phoneIcon;
+    private readonly Icon? _starIcon;
+    private readonly Bitmap _phoneMenuBitmap;
+    private readonly Bitmap? _starMenuBitmap;
     private AppSettings _settings;
     private string? _currentEndpoint;
     private string? _currentSerial;
-    private int _scanInProgress;
+    private string? _lastShortcutSerial;
+    private Process? _clipboardScrcpyProcess;
+    private bool _clipboardToggleUpdating;
     private bool _isDisposed;
 
     public TrayApplicationContext()
@@ -60,16 +73,25 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _logFile = Path.Combine(_appDirectory, "adb-buddy.log");
         _settings = LoadSettings();
 
-        var menu = new ContextMenuStrip();
+        _phoneIcon = ExtractShellIcon(99) ?? (Icon)SystemIcons.Application.Clone();
+        _starIcon = ExtractShellIcon(43);
+        _phoneMenuBitmap = _phoneIcon.ToBitmap();
+        _starMenuBitmap = _starIcon?.ToBitmap();
+
+        _contextMenu = new ContextMenuStrip();
         _statusItem = new ToolStripMenuItem("Starting…") { Enabled = false };
-        menu.Items.Add(_statusItem);
-        menu.Items.Add(new ToolStripSeparator());
+        _contextMenu.Items.Add(_statusItem);
+        _contextMenu.Items.Add(new ToolStripSeparator());
 
         var connectItem = new ToolStripMenuItem("Connect now");
         connectItem.Click += async (_, _) => await ScanAndConnectAsync(manual: true);
-        menu.Items.Add(connectItem);
+        _contextMenu.Items.Add(connectItem);
 
-        _autoConnectItem = new ToolStripMenuItem("Auto-connect") { CheckOnClick = true, Checked = _settings.AutoConnect };
+        _autoConnectItem = new ToolStripMenuItem("Auto-connect")
+        {
+            CheckOnClick = true,
+            Checked = _settings.AutoConnect
+        };
         _autoConnectItem.CheckedChanged += (_, _) =>
         {
             _settings.AutoConnect = _autoConnectItem.Checked;
@@ -79,54 +101,119 @@ internal sealed class TrayApplicationContext : ApplicationContext
             else
                 SetStatus("Auto-connect paused");
         };
-        menu.Items.Add(_autoConnectItem);
+        _contextMenu.Items.Add(_autoConnectItem);
 
-        menu.Items.Add(new ToolStripSeparator());
+        _contextMenu.Items.Add(new ToolStripSeparator());
 
-        var clipboardItem = new ToolStripMenuItem("Start clipboard-only scrcpy");
-        clipboardItem.Click += async (_, _) => await LaunchScrcpyAsync(clipboardOnly: true);
-        menu.Items.Add(clipboardItem);
+        _clipboardOnlyItem = new ToolStripMenuItem("Clipboard-only scrcpy (toggle)")
+        {
+            CheckOnClick = true
+        };
+        _clipboardOnlyItem.CheckedChanged += async (_, _) =>
+        {
+            if (_clipboardToggleUpdating)
+                return;
 
-        var mirrorItem = new ToolStripMenuItem("Start scrcpy mirror");
-        mirrorItem.Click += async (_, _) => await LaunchScrcpyAsync(clipboardOnly: false);
-        menu.Items.Add(mirrorItem);
+            if (_clipboardOnlyItem.Checked)
+                await StartClipboardOnlyScrcpyAsync();
+            else
+                StopClipboardOnlyScrcpy();
+        };
+        _contextMenu.Items.Add(_clipboardOnlyItem);
 
-        menu.Items.Add(new ToolStripSeparator());
+        var mirrorItem = new ToolStripMenuItem("Start scrcpy mirror")
+        {
+            Image = _phoneMenuBitmap
+        };
+        mirrorItem.Click += async (_, _) => await LaunchScrcpyAsync();
+        _contextMenu.Items.Add(mirrorItem);
+
+        var brightnessItem = new ToolStripMenuItem("Brightness")
+        {
+            Image = _starMenuBitmap
+        };
+        brightnessItem.Click += async (_, _) => await RunBrightnessAsync();
+        _contextMenu.Items.Add(brightnessItem);
+
+        _contextMenu.Items.Add(new ToolStripSeparator());
+
+        _keepShortcutItem = new ToolStripMenuItem("Keep “w” Start menu shortcut updated")
+        {
+            CheckOnClick = true,
+            Checked = _settings.KeepStartMenuShortcutUpdated
+        };
+        _keepShortcutItem.CheckedChanged += async (_, _) =>
+        {
+            _settings.KeepStartMenuShortcutUpdated = _keepShortcutItem.Checked;
+            _lastShortcutSerial = null;
+            SaveSettings();
+            if (_keepShortcutItem.Checked)
+                await ScanAndConnectAsync(manual: true);
+        };
+        _contextMenu.Items.Add(_keepShortcutItem);
 
         var settingsItem = new ToolStripMenuItem("Settings…");
         settingsItem.Click += (_, _) => ShowSettings();
-        menu.Items.Add(settingsItem);
+        _contextMenu.Items.Add(settingsItem);
 
         var logItem = new ToolStripMenuItem("Open log");
         logItem.Click += (_, _) => OpenLog();
-        menu.Items.Add(logItem);
+        _contextMenu.Items.Add(logItem);
 
-        _startupItem = new ToolStripMenuItem("Start with Windows") { CheckOnClick = true, Checked = _settings.StartWithWindows };
+        _startupItem = new ToolStripMenuItem("Start with Windows")
+        {
+            CheckOnClick = true,
+            Checked = _settings.StartWithWindows
+        };
         _startupItem.CheckedChanged += (_, _) =>
         {
             _settings.StartWithWindows = _startupItem.Checked;
             SaveSettings();
             SetRunAtStartup(_settings.StartWithWindows);
         };
-        menu.Items.Add(_startupItem);
+        _contextMenu.Items.Add(_startupItem);
 
-        menu.Items.Add(new ToolStripSeparator());
+        _contextMenu.Items.Add(new ToolStripSeparator());
         var exitItem = new ToolStripMenuItem("Exit");
         exitItem.Click += (_, _) => ExitThread();
-        menu.Items.Add(exitItem);
+        _contextMenu.Items.Add(exitItem);
 
         _trayIcon = new NotifyIcon
         {
-            Icon = SystemIcons.Application,
+            Icon = _phoneIcon,
             Text = "ADB Buddy: starting",
-            ContextMenuStrip = menu,
+            ContextMenuStrip = _contextMenu,
             Visible = true
         };
-        _trayIcon.DoubleClick += async (_, _) => await ScanAndConnectAsync(manual: true);
+        // A left click opens the same context menu as a right click.
+        _trayIcon.MouseClick += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left && !_contextMenu.Visible)
+                _contextMenu.Show(Cursor.Position);
+        };
 
         _timer = new System.Windows.Forms.Timer { Interval = 5000 };
         _timer.Tick += async (_, _) =>
         {
+            if (_clipboardScrcpyProcess is not null)
+            {
+                try
+                {
+                    if (_clipboardScrcpyProcess.HasExited)
+                    {
+                        Log("Clipboard-only scrcpy exited.");
+                        _clipboardScrcpyProcess.Dispose();
+                        _clipboardScrcpyProcess = null;
+                        SetClipboardToggle(false);
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                    _clipboardScrcpyProcess = null;
+                    SetClipboardToggle(false);
+                }
+            }
+
             if (_settings.AutoConnect)
                 await ScanAndConnectAsync(manual: false);
         };
@@ -167,11 +254,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
-    private async Task ScanAndConnectAsync(bool manual)
+    private async Task<bool> ScanAndConnectAsync(bool manual)
     {
-        if (Interlocked.Exchange(ref _scanInProgress, 1) != 0)
-            return;
-
+        await _scanGate.WaitAsync();
         try
         {
             _currentEndpoint = null;
@@ -182,7 +267,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 SetStatus("ADB not found — set adb.exe path");
                 if (manual)
                     MessageBox.Show("ADB was not found. Install Android SDK Platform-Tools or select adb.exe in Settings.", "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
+                return false;
             }
 
             var mdnsResult = await RunProcessAsync(adb, new[] { "mdns", "services" }, ProcessTimeout);
@@ -192,8 +277,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 SetStatus("mDNS query failed");
                 Log($"adb mdns services failed ({mdnsResult.ExitCode}): {reason}");
                 if (manual)
-                    MessageBox.Show($"ADB could not list mDNS services.\n\n{reason}\n\nTry updating Android SDK Platform-Tools and check `adb mdns services` in a terminal.", "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
+                    MessageBox.Show($"ADB could not list mDNS services.\n\n{reason}\n\nTry updating Android SDK Platform-Tools and check 'adb mdns services' in a terminal.", "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
             }
 
             var service = FindTargetService(mdnsResult.StdOut, _settings.TargetIp);
@@ -208,38 +293,37 @@ internal sealed class TrayApplicationContext : ApplicationContext
                         "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }
                 Log("No matching _adb-tls-connect._tcp service found.");
-                return;
+                return false;
             }
 
             _currentEndpoint = service.Endpoint;
             var devicesResult = await RunProcessAsync(adb, new[] { "devices" }, ProcessTimeout);
             var connectedSerial = FindConnectedSerial(devicesResult.StdOut, service);
-            if (connectedSerial is not null)
-            {
-                _currentSerial = connectedSerial;
-                SetStatus($"Connected: {service.Endpoint}");
-                return;
-            }
 
-            SetStatus($"Connecting to {service.Endpoint}…");
-            var connectResult = await RunProcessAsync(adb, new[] { "connect", service.Endpoint }, ProcessTimeout);
-            var verifyResult = await RunProcessAsync(adb, new[] { "devices" }, ProcessTimeout);
-            connectedSerial = FindConnectedSerial(verifyResult.StdOut, service);
-
-            if (connectedSerial is not null)
+            if (connectedSerial is null)
             {
-                _currentSerial = connectedSerial;
-                SetStatus($"Connected: {service.Endpoint}");
+                SetStatus($"Connecting to {service.Endpoint}…");
+                var connectResult = await RunProcessAsync(adb, new[] { "connect", service.Endpoint }, ProcessTimeout);
+                var verifyResult = await RunProcessAsync(adb, new[] { "devices" }, ProcessTimeout);
+                connectedSerial = FindConnectedSerial(verifyResult.StdOut, service);
+
+                if (connectedSerial is null)
+                {
+                    var reason = FirstUsefulLine(connectResult.StdErr, connectResult.StdOut, verifyResult.StdErr);
+                    SetStatus($"Connect failed: {service.Endpoint}");
+                    Log($"Connect to {service.Endpoint} did not appear in adb devices: {reason}");
+                    if (manual)
+                        MessageBox.Show($"ADB did not connect to {service.Endpoint}.\n\n{reason}", "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return false;
+                }
+
                 Log($"Connected to {service.Endpoint}. {FirstUsefulLine(connectResult.StdOut, connectResult.StdErr)}");
             }
-            else
-            {
-                var reason = FirstUsefulLine(connectResult.StdErr, connectResult.StdOut, verifyResult.StdErr);
-                SetStatus($"Connect failed: {service.Endpoint}");
-                Log($"Connect to {service.Endpoint} did not appear in `adb devices`: {reason}");
-                if (manual)
-                    MessageBox.Show($"ADB did not connect to {service.Endpoint}.\n\n{reason}", "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
+
+            _currentSerial = connectedSerial;
+            SetStatus($"Connected: {service.Endpoint} (selected {connectedSerial})");
+            UpdateStartMenuShortcutIfNeeded();
+            return true;
         }
         catch (Exception ex)
         {
@@ -247,22 +331,22 @@ internal sealed class TrayApplicationContext : ApplicationContext
             Log($"Scan error: {ex}");
             if (manual)
                 MessageBox.Show(ex.Message, "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return false;
         }
         finally
         {
-            Interlocked.Exchange(ref _scanInProgress, 0);
+            _scanGate.Release();
         }
     }
 
-    private async Task LaunchScrcpyAsync(bool clipboardOnly)
+    private async Task LaunchScrcpyAsync()
     {
         try
         {
-            // Refresh the discovered endpoint before launching scrcpy so a stale port is never reused.
-            await ScanAndConnectAsync(manual: true);
-
-            if (string.IsNullOrWhiteSpace(_currentEndpoint) || string.IsNullOrWhiteSpace(_currentSerial))
+            if (!await ScanAndConnectAsync(manual: true))
                 return;
+
+            StopClipboardOnlyScrcpy();
 
             var scrcpy = ResolveExecutable(_settings.ScrcpyPath, "scrcpy.exe");
             if (scrcpy is null)
@@ -271,31 +355,294 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 return;
             }
 
-            var args = new List<string> { "--serial", _currentSerial ?? _currentEndpoint };
-            if (clipboardOnly)
+            var args = new[]
             {
-                // Control/clipboard channel remains active; video/audio/window are suppressed.
-                args.AddRange(new[] { "--no-video", "--no-audio", "--no-window" });
-            }
-
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = scrcpy,
-                UseShellExecute = false,
-                WorkingDirectory = Path.GetDirectoryName(scrcpy) ?? AppContext.BaseDirectory
+                "--serial", _currentSerial!,
+                "--gamepad=uhid",
+                "--no-audio",
+                "--no-mouse-hover",
+                "--keep-active",
+                "--background-color=000"
             };
-            foreach (var arg in args)
-                startInfo.ArgumentList.Add(arg);
 
-            Process.Start(startInfo);
-            Log($"Started scrcpy ({(clipboardOnly ? "clipboard-only" : "mirror")}) for {_currentSerial ?? _currentEndpoint}.");
+            using (StartScrcpyHidden(scrcpy, args, "mirror", captureOutput: false))
+            {
+                Log($"Started scrcpy mirror for selected device {_currentSerial}.");
+            }
         }
         catch (Exception ex)
         {
-            Log($"Could not launch scrcpy: {ex}");
+            Log($"Could not launch scrcpy mirror: {ex}");
             MessageBox.Show($"Could not launch scrcpy.\n\n{ex.Message}", "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
+
+    private async Task StartClipboardOnlyScrcpyAsync()
+    {
+        try
+        {
+            if (_clipboardScrcpyProcess is not null)
+            {
+                try
+                {
+                    if (!_clipboardScrcpyProcess.HasExited)
+                        return;
+                }
+                catch (InvalidOperationException) { }
+                _clipboardScrcpyProcess.Dispose();
+                _clipboardScrcpyProcess = null;
+            }
+
+            if (!await ScanAndConnectAsync(manual: true))
+            {
+                SetClipboardToggle(false);
+                return;
+            }
+
+            var scrcpy = ResolveExecutable(_settings.ScrcpyPath, "scrcpy.exe");
+            if (scrcpy is null)
+            {
+                SetClipboardToggle(false);
+                MessageBox.Show("scrcpy.exe was not found. Set its path in Settings or add its folder to PATH.", "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            // Do NOT pass --no-window: the control-only window must receive Ctrl+V.
+            // --no-video disables the video stream but keeps the keyboard/control channel.
+            var args = new[]
+            {
+                "--serial", _currentSerial!,
+                "--no-video",
+                "--no-audio",
+                "--keep-active",
+                "--window-title", "ADB Buddy Clipboard - focus here and press Ctrl+V"
+            };
+
+            _clipboardScrcpyProcess = StartScrcpyHidden(scrcpy, args, "clipboard-only");
+            Log($"Started clipboard-only scrcpy for selected device {_currentSerial}. The control window remains available for Ctrl+V.");
+        }
+        catch (Exception ex)
+        {
+            SetClipboardToggle(false);
+            Log($"Could not launch clipboard-only scrcpy: {ex}");
+            MessageBox.Show($"Could not launch clipboard-only scrcpy.\n\n{ex.Message}", "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private Process StartScrcpyHidden(string scrcpy, IEnumerable<string> arguments, string mode, bool captureOutput = true)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = scrcpy,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = captureOutput,
+            RedirectStandardError = captureOutput,
+            WorkingDirectory = Path.GetDirectoryName(scrcpy) ?? AppContext.BaseDirectory
+        };
+
+        foreach (var argument in arguments)
+            startInfo.ArgumentList.Add(argument);
+
+        var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
+        if (captureOutput)
+        {
+            process.OutputDataReceived += (_, e) =>
+            {
+                if (!string.IsNullOrWhiteSpace(e.Data))
+                    Log($"scrcpy [{mode}]: {e.Data}");
+            };
+            process.ErrorDataReceived += (_, e) =>
+            {
+                if (!string.IsNullOrWhiteSpace(e.Data))
+                    Log($"scrcpy [{mode}]: {e.Data}");
+            };
+        }
+
+        if (!process.Start())
+            throw new InvalidOperationException("Windows could not start scrcpy.exe.");
+
+        if (captureOutput)
+        {
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+        }
+        return process;
+    }
+
+    private void StopClipboardOnlyScrcpy()
+    {
+        var process = _clipboardScrcpyProcess;
+        _clipboardScrcpyProcess = null;
+        if (process is null)
+        {
+            SetClipboardToggle(false);
+            return;
+        }
+
+        try
+        {
+            if (!process.HasExited)
+                process.Kill(entireProcessTree: true);
+            Log("Stopped clipboard-only scrcpy.");
+        }
+        catch (Exception ex)
+        {
+            Log($"Could not stop clipboard-only scrcpy cleanly: {ex.Message}");
+        }
+        finally
+        {
+            process.Dispose();
+            SetClipboardToggle(false);
+        }
+    }
+
+    private void SetClipboardToggle(bool isChecked)
+    {
+        if (_clipboardOnlyItem.Checked == isChecked)
+            return;
+
+        _clipboardToggleUpdating = true;
+        try
+        {
+            _clipboardOnlyItem.Checked = isChecked;
+        }
+        finally
+        {
+            _clipboardToggleUpdating = false;
+        }
+    }
+
+    private async Task RunBrightnessAsync()
+    {
+        try
+        {
+            if (!await ScanAndConnectAsync(manual: true))
+                return;
+
+            var adb = ResolveExecutable(_settings.AdbPath, "adb.exe");
+            if (adb is null || string.IsNullOrWhiteSpace(_currentSerial))
+                return;
+
+            var commands = Enumerable.Repeat("input keyevent 220", 19).ToList();
+            commands.Add("cmd statusbar expand-settings");
+            commands.Add("sleep 2");
+            commands.Add("input tap 50 50");
+            var remoteCommand = string.Join("; ", commands);
+
+            var result = await RunProcessAsync(
+                adb,
+                new[] { "-s", _currentSerial, "shell", remoteCommand },
+                TimeSpan.FromSeconds(30));
+
+            if (result.ExitCode != 0)
+            {
+                var reason = FirstUsefulLine(result.StdErr, result.StdOut);
+                Log($"Brightness command failed: {reason}");
+                MessageBox.Show($"Brightness command failed.\n\n{reason}", "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            Log($"Brightness shortcut executed on {_currentSerial}.");
+        }
+        catch (Exception ex)
+        {
+            Log($"Brightness command failed: {ex}");
+            MessageBox.Show($"Brightness command failed.\n\n{ex.Message}", "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private void UpdateStartMenuShortcutIfNeeded()
+    {
+        if (!_settings.KeepStartMenuShortcutUpdated
+            || string.IsNullOrWhiteSpace(_currentSerial)
+            || string.Equals(_lastShortcutSerial, _currentSerial, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        _lastShortcutSerial = _currentSerial;
+        try
+        {
+            var scrcpy = ResolveExecutable(_settings.ScrcpyPath, "scrcpy.exe");
+            if (scrcpy is null)
+                throw new FileNotFoundException("scrcpy.exe was not found.");
+
+            var scrcpyDirectory = Path.GetDirectoryName(scrcpy) ?? AppContext.BaseDirectory;
+            var noConsoleScript = Path.Combine(scrcpyDirectory, "scrcpy-noconsole.vbs");
+            if (!File.Exists(noConsoleScript))
+                throw new FileNotFoundException("scrcpy-noconsole.vbs was not found next to scrcpy.exe.", noConsoleScript);
+
+            var programs = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+            var shortcutDirectory = Path.Combine(programs, "ADB Buddy");
+            Directory.CreateDirectory(shortcutDirectory);
+            var shortcutPath = Path.Combine(shortcutDirectory, "w - Phone Mirror.lnk");
+            var wscript = Path.Combine(Environment.SystemDirectory, "wscript.exe");
+
+            var shellType = Type.GetTypeFromProgID("WScript.Shell")
+                ?? throw new InvalidOperationException("Windows Script Host is unavailable.");
+            object shellObject = Activator.CreateInstance(shellType)
+                ?? throw new InvalidOperationException("Could not create Windows Script Host.");
+            object? shortcutObject = null;
+
+            try
+            {
+                dynamic shell = shellObject;
+                shortcutObject = shell.CreateShortcut(shortcutPath);
+                dynamic shortcut = shortcutObject;
+                shortcut.TargetPath = wscript;
+                shortcut.Arguments = $"\"{noConsoleScript}\" --serial \"{_currentSerial}\" --gamepad=uhid --no-audio --no-mouse-hover --keep-active --background-color=000";
+                shortcut.WorkingDirectory = scrcpyDirectory;
+                shortcut.Description = "Launch the currently discovered ADB wireless device in scrcpy.";
+                shortcut.IconLocation = Path.Combine(Environment.SystemDirectory, "shell32.dll") + ",99";
+                shortcut.Save();
+            }
+            finally
+            {
+                if (shortcutObject is not null && Marshal.IsComObject(shortcutObject))
+                    Marshal.FinalReleaseComObject(shortcutObject);
+                if (Marshal.IsComObject(shellObject))
+                    Marshal.FinalReleaseComObject(shellObject);
+            }
+
+            Log($"Updated Start menu shortcut with serial {_currentSerial}: {shortcutPath}");
+        }
+        catch (Exception ex)
+        {
+            Log($"Could not update Start menu shortcut: {ex.Message}");
+            if (_keepShortcutItem.Checked)
+                SetStatus("Connected; Start menu shortcut update failed — open log");
+        }
+    }
+
+    private static Icon? ExtractShellIcon(int index)
+    {
+        var shell32 = Path.Combine(Environment.SystemDirectory, "shell32.dll");
+        var large = new IntPtr[1];
+        var small = new IntPtr[1];
+        _ = ExtractIconEx(shell32, index, large, small, 1);
+
+        var chosen = small[0] != IntPtr.Zero ? small[0] : large[0];
+        if (chosen == IntPtr.Zero)
+            return null;
+
+        try
+        {
+            return (Icon)Icon.FromHandle(chosen).Clone();
+        }
+        finally
+        {
+            if (large[0] != IntPtr.Zero)
+                DestroyIcon(large[0]);
+            if (small[0] != IntPtr.Zero && small[0] != large[0])
+                DestroyIcon(small[0]);
+        }
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint ExtractIconEx(string file, int index, [Out] IntPtr[] largeIcons, [Out] IntPtr[] smallIcons, uint iconCount);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DestroyIcon(IntPtr iconHandle);
 
     private void ShowSettings()
     {
@@ -306,6 +653,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _settings.TargetIp = form.TargetIp;
         _settings.AdbPath = form.AdbPath;
         _settings.ScrcpyPath = form.ScrcpyPath;
+        _lastShortcutSerial = null;
         SaveSettings();
         _ = ScanAndConnectAsync(manual: false);
     }
@@ -497,7 +845,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         try
         {
-            File.AppendAllText(_logFile, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}{Environment.NewLine}", Encoding.UTF8);
+            lock (_logLock)
+            {
+                File.AppendAllText(_logFile, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}{Environment.NewLine}", Encoding.UTF8);
+            }
         }
         catch { /* Logging must never stop the tray app. */ }
     }
@@ -507,8 +858,25 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _isDisposed = true;
         _timer.Stop();
         _timer.Dispose();
+
+        try
+        {
+            if (_clipboardScrcpyProcess is not null && !_clipboardScrcpyProcess.HasExited)
+                _clipboardScrcpyProcess.Kill(entireProcessTree: true);
+        }
+        catch { }
+        _clipboardScrcpyProcess?.Dispose();
+        _clipboardScrcpyProcess = null;
+
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
+        _contextMenu.Dispose();
+        _phoneMenuBitmap.Dispose();
+        _starMenuBitmap?.Dispose();
+        _phoneIcon.Dispose();
+        _starIcon?.Dispose();
+        _scanGate.Dispose();
+
         Log("ADB Buddy exited.");
         base.ExitThreadCore();
     }
