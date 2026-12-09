@@ -33,7 +33,7 @@ Or run the **Build self-contained Windows app** GitHub Actions workflow and down
 - **Start with Windows** enables/disables startup.
 - **Open log** opens `%APPDATA%\AdbBuddy\adb-buddy.log`.
 
-The app launches scrcpy directly with its console hidden and captures its output in the log file, so no redundant CMD window remains open.
+The app launches scrcpy without an attached CMD window. Clipboard-only scrcpy output is captured in the log file; normal mirror launch is silent, and the scrcpy window is shown on its own.
 
 ## Multiple ADB devices / stale 5555 connection
 
