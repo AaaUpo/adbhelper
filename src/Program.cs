@@ -645,6 +645,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _settings.TargetIp = form.TargetIp;
         _settings.AdbPath = form.AdbPath;
         _settings.ScrcpyPath = form.ScrcpyPath;
+        _lastShortcutSerial = null;
         SaveSettings();
         _ = ScanAndConnectAsync(manual: false);
     }
