@@ -3,6 +3,8 @@ name: Build self-contained Windows app
 on:
   workflow_dispatch:
   push:
+    branches: [ main, feature/tray-scrcpy-clipboard ]
+  pull_request:
     branches: [ main ]
 
 jobs:
