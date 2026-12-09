@@ -365,8 +365,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 "--background-color=000"
             };
 
-            StartScrcpyHidden(scrcpy, args, "mirror");
-            Log($"Started scrcpy mirror for selected device {_currentSerial}.");
+            using (StartScrcpyHidden(scrcpy, args, "mirror", captureOutput: false))
+            {
+                Log($"Started scrcpy mirror for selected device {_currentSerial}.");
+            }
         }
         catch (Exception ex)
         {
@@ -427,15 +429,15 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
-    private Process StartScrcpyHidden(string scrcpy, IEnumerable<string> arguments, string mode)
+    private Process StartScrcpyHidden(string scrcpy, IEnumerable<string> arguments, string mode, bool captureOutput = true)
     {
         var startInfo = new ProcessStartInfo
         {
             FileName = scrcpy,
             UseShellExecute = false,
             CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
+            RedirectStandardOutput = captureOutput,
+            RedirectStandardError = captureOutput,
             WorkingDirectory = Path.GetDirectoryName(scrcpy) ?? AppContext.BaseDirectory
         };
 
@@ -443,22 +445,28 @@ internal sealed class TrayApplicationContext : ApplicationContext
             startInfo.ArgumentList.Add(argument);
 
         var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
-        process.OutputDataReceived += (_, e) =>
+        if (captureOutput)
         {
-            if (!string.IsNullOrWhiteSpace(e.Data))
-                Log($"scrcpy [{mode}]: {e.Data}");
-        };
-        process.ErrorDataReceived += (_, e) =>
-        {
-            if (!string.IsNullOrWhiteSpace(e.Data))
-                Log($"scrcpy [{mode}]: {e.Data}");
-        };
+            process.OutputDataReceived += (_, e) =>
+            {
+                if (!string.IsNullOrWhiteSpace(e.Data))
+                    Log($"scrcpy [{mode}]: {e.Data}");
+            };
+            process.ErrorDataReceived += (_, e) =>
+            {
+                if (!string.IsNullOrWhiteSpace(e.Data))
+                    Log($"scrcpy [{mode}]: {e.Data}");
+            };
+        }
 
         if (!process.Start())
             throw new InvalidOperationException("Windows could not start scrcpy.exe.");
 
-        process.BeginOutputReadLine();
-        process.BeginErrorReadLine();
+        if (captureOutput)
+        {
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+        }
         return process;
     }
 
