@@ -630,7 +630,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     }
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern uint ExtractIconEx(string file, int index, IntPtr[] largeIcons, IntPtr[] smallIcons, uint iconCount);
+    private static extern uint ExtractIconEx(string file, int index, [Out] IntPtr[] largeIcons, [Out] IntPtr[] smallIcons, uint iconCount);
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
