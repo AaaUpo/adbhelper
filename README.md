@@ -29,7 +29,7 @@ You do not pair using the connection port. _adb-tls-pairing._tcp is used only fo
 - Left-click the tray icon — opens two square quick actions:
   - Brightness — repeats Android brightness-down keycode 220 twenty times, expands Quick Settings, waits two seconds, then taps at (50, 50), matching the supplied batch-file sequence.
   - Wi-Fi mirroring — launches scrcpy for the currently selected ADB device. It works over USB as well as Wi-Fi.
-- Right-click the tray icon — opens the connection menu to the right of the pointer when screen space permits.
+- Right-click the tray icon — opens the native Windows tray menu, with normal Windows positioning and dismissal. It includes **Brightness** (shell icon `shell32.dll,-322`) and **Start scrcpy mirror** (shell icon `shell32.dll,-310`), as well as connection, clipboard, and Settings controls.
 - Clipboard sync (PC ↔ phone) — enables automatic text clipboard synchronization. Windows clipboard text is sent to Android when the clipboard changes; scrcpy handles Android-to-Windows updates. The background scrcpy process has no video, audio, window, or console.
 - Settings — edit the target IP, optional exact device serial, adb/scrcpy paths, mirror arguments, startup setting, and open the log.
 
