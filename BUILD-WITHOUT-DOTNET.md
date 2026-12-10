@@ -1,14 +1,15 @@
 # Get AdbBuddy.exe without installing .NET on your PC
 
-This project includes a GitHub Actions workflow that builds a self-contained Windows x64 executable on a hosted Windows runner. The .NET 8 SDK is installed only on that temporary build machine; it is not required on the PC where you run AdbBuddy.
+The GitHub Actions workflow builds a small Android clipboard helper APK, embeds it into the Windows application, then publishes a self-contained Windows x64 executable.
 
-1. Create a new empty repository on GitHub.
-2. Extract this ZIP and upload the **contents** of the `AdbBuddy` folder to the repository (keep the `.github` folder; if your file manager hides dot-folders, enable hidden items).
-3. Open the repository's **Actions** tab and select **Build self-contained Windows app**.
-4. Click **Run workflow**.
-5. When the run completes, open it and download the `AdbBuddy-win-x64` artifact.
-6. Extract the artifact and run `AdbBuddy.exe`.
+1. Open the repository's Actions tab.
+2. Select Build self-contained Windows app.
+3. Click Run workflow.
+4. When both build jobs complete, open the Windows build job and download the AdbBuddy-win-x64 artifact.
+5. Extract the artifact and run AdbBuddy.exe.
 
-The result targets Windows x64 and bundles the .NET runtime. It still uses your existing Android `adb.exe` and (if you use the scrcpy menu item) your existing `scrcpy.exe`.
+The .NET 8 SDK and Android SDK are used only on the hosted GitHub build runners. Neither SDK is required on the PC where you run ADB Buddy.
 
-You can also build locally with `publish.bat`, but that route requires the .NET 8 SDK on the build PC.
+The finished executable still uses your existing adb.exe and (for scrcpy features) your existing scrcpy installation. When you first enable clipboard sync, ADB Buddy installs the bundled no-UI clipboard helper APK on the currently connected Android device.
+
+For a local Windows build, install the .NET 8 SDK, build android/app with Android SDK / Gradle, copy android/app/build/outputs/apk/debug/app-debug.apk to src/Resources/AdbBuddyClipboard.apk, then run publish.bat.
