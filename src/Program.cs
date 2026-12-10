@@ -73,11 +73,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private readonly string _settingsFile;
     private readonly string _logFile;
     private readonly NotifyIcon _trayIcon;
-    private readonly ContextMenuStrip _contextMenu;
-    private readonly ToolStripMenuItem _statusItem;
-    private readonly ToolStripMenuItem _autoConnectItem;
-    private readonly ToolStripMenuItem _clipboardSyncItem;
-    private readonly List<Image> _menuImages = new();
+    private readonly TrayMenuOwnerWindow _trayMenuOwner;
     private readonly System.Windows.Forms.Timer _timer;
     private readonly SemaphoreSlim _scanGate = new(1, 1);
     private readonly SemaphoreSlim _clipboardSendGate = new(1, 1);
@@ -91,7 +87,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private Process? _clipboardScrcpyProcess;
     private ClipboardWatcher? _clipboardWatcher;
     private QuickActionsForm? _quickActions;
-    private bool _suppressMenuEvents;
+    private string _statusText = "Starting…";
+    private bool _nativeMenuOpen;
     private bool _isDisposed;
 
     public TrayApplicationContext()
@@ -102,70 +99,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _logFile = Path.Combine(_appDirectory, "adb-buddy.log");
         _settings = LoadSettings();
 
-        _contextMenu = new ContextMenuStrip
-        {
-            RightToLeft = RightToLeft.No,
-            AutoClose = true
-        };
-        _statusItem = new ToolStripMenuItem("Starting…") { Enabled = false };
-        _contextMenu.Items.Add(_statusItem);
-        _contextMenu.Items.Add(new ToolStripSeparator());
-
-        var connectItem = new ToolStripMenuItem("Connect now");
-        connectItem.Click += async (_, _) => await ScanAndConnectAsync(manual: true);
-        _contextMenu.Items.Add(connectItem);
-
-        _autoConnectItem = new ToolStripMenuItem("Auto-connect")
-        {
-            CheckOnClick = true,
-            Checked = _settings.AutoConnect
-        };
-        _autoConnectItem.CheckedChanged += (_, _) =>
-        {
-            if (_suppressMenuEvents)
-                return;
-            _settings.AutoConnect = _autoConnectItem.Checked;
-            SaveSettings();
-            if (_settings.AutoConnect)
-                _ = ScanAndConnectAsync(manual: false);
-            else
-                SetStatus("Auto-connect paused");
-        };
-        _contextMenu.Items.Add(_autoConnectItem);
-
-        _contextMenu.Items.Add(new ToolStripSeparator());
-
-        var brightnessMenuItem = new ToolStripMenuItem("Brightness");
-        SetMenuIcon(brightnessMenuItem, 322);
-        brightnessMenuItem.Click += async (_, _) => await RunBrightnessAsync();
-        _contextMenu.Items.Add(brightnessMenuItem);
-
-        var mirrorMenuItem = new ToolStripMenuItem("Start scrcpy mirror");
-        SetMenuIcon(mirrorMenuItem, 310);
-        mirrorMenuItem.Click += async (_, _) => await LaunchMirrorAsync();
-        _contextMenu.Items.Add(mirrorMenuItem);
-
-        _clipboardSyncItem = new ToolStripMenuItem("Clipboard sync (PC ↔ phone)")
-        {
-            CheckOnClick = true,
-            Checked = _settings.ClipboardSyncEnabled
-        };
-        _clipboardSyncItem.CheckedChanged += async (_, _) =>
-        {
-            if (_suppressMenuEvents)
-                return;
-            await SetClipboardSyncAsync(_clipboardSyncItem.Checked, saveSetting: true);
-        };
-        _contextMenu.Items.Add(_clipboardSyncItem);
-
-        _contextMenu.Items.Add(new ToolStripSeparator());
-        var settingsItem = new ToolStripMenuItem("Settings…");
-        settingsItem.Click += (_, _) => ShowSettings();
-        _contextMenu.Items.Add(settingsItem);
-
-        var exitItem = new ToolStripMenuItem("Exit");
-        exitItem.Click += (_, _) => ExitThread();
-        _contextMenu.Items.Add(exitItem);
+        _trayMenuOwner = new TrayMenuOwnerWindow();
 
         _trayIcon = new NotifyIcon
         {
@@ -180,7 +114,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             if (e.Button == MouseButtons.Left)
                 ShowQuickActions();
             else if (e.Button == MouseButtons.Right)
-                ShowContextMenuBesideCursor();
+                ShowNativeContextMenu();
         };
 
         _timer = new System.Windows.Forms.Timer { Interval = 5000 };
@@ -535,7 +469,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
             _settings.ClipboardSyncEnabled = false;
             if (saveSetting)
                 SaveSettings();
-            UpdateClipboardMenu(false);
             SetStatus("Clipboard sync off");
             Log("Clipboard sync disabled.");
             return;
@@ -559,14 +492,12 @@ internal sealed class TrayApplicationContext : ApplicationContext
             EnsureClipboardScrcpyRunning();
             if (Clipboard.ContainsText(TextDataFormat.UnicodeText))
                 await HandleWindowsClipboardChangedAsync(Clipboard.GetText(TextDataFormat.UnicodeText));
-            UpdateClipboardMenu(true);
             SetStatus("Clipboard sync on");
             Log($"Clipboard sync enabled for {_currentSerial}. PC clipboard text is sent to Android; scrcpy handles phone-to-PC updates.");
         }
         catch (Exception ex)
         {
             _settings.ClipboardSyncEnabled = false;
-            UpdateClipboardMenu(false);
             if (saveSetting)
                 SaveSettings();
             _clipboardWatcher?.Dispose();
@@ -576,13 +507,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
             MessageBox.Show($"Could not enable clipboard sync.{Environment.NewLine}{Environment.NewLine}{ex.Message}",
                 "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
-    }
-
-    private void UpdateClipboardMenu(bool enabled)
-    {
-        _suppressMenuEvents = true;
-        _clipboardSyncItem.Checked = enabled;
-        _suppressMenuEvents = false;
     }
 
     private async Task EnsureClipboardHelperInstalledAsync(string adb, string serial)
@@ -826,53 +750,74 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _quickActions.Activate();
     }
 
-    private void ShowContextMenuBesideCursor()
+    private async void ShowNativeContextMenu()
     {
-        if (_contextMenu.Visible)
+        if (_isDisposed || _nativeMenuOpen)
             return;
 
-        var cursor = Cursor.Position;
-        var workingArea = Screen.FromPoint(cursor).WorkingArea;
-        var menuSize = _contextMenu.GetPreferredSize(Size.Empty);
-        const int edgePadding = 8;
-        const int cursorGap = 8;
+        _nativeMenuOpen = true;
+        try
+        {
+            using var menu = new NativePopupMenu();
+            menu.AddDisabledItem(_statusText);
+            menu.AddSeparator();
+            menu.AddItem(NativePopupMenu.ConnectNow, "Connect now");
+            menu.AddItem(NativePopupMenu.AutoConnect, "Auto-connect", isChecked: _settings.AutoConnect);
+            menu.AddSeparator();
+            menu.AddItem(NativePopupMenu.Brightness, "Brightness");
+            menu.AddItem(NativePopupMenu.StartMirror, "Start scrcpy mirror");
+            menu.AddItem(NativePopupMenu.ClipboardSync, "Clipboard sync (PC ↔ phone)",
+                isChecked: _settings.ClipboardSyncEnabled);
+            menu.AddSeparator();
+            menu.AddItem(NativePopupMenu.Settings, "Settings…");
+            menu.AddItem(NativePopupMenu.Exit, "Exit");
 
-        // Place the complete menu above the pointer. If the pointer is too close
-        // to the top edge, put the menu below it rather than clipping it.
-        var y = cursor.Y - menuSize.Height - cursorGap;
-        if (y < workingArea.Top + edgePadding)
-            y = cursor.Y + cursorGap;
+            var cursor = Cursor.Position;
+            var selectedCommand = menu.TrackAt(
+                _trayMenuOwner.Handle,
+                cursor.X + 6,
+                cursor.Y - 6);
 
-        // Prefer the right of the pointer, flipping only if the menu would cross
-        // the right working-area boundary.
-        var x = cursor.X + cursorGap;
-        if (x + menuSize.Width > workingArea.Right - edgePadding)
-            x = cursor.X - menuSize.Width - cursorGap;
-
-        // Keep a visible margin from all monitor edges, including when the pointer
-        // is near a corner or the popup is wider/taller than the available space.
-        var minX = workingArea.Left + edgePadding;
-        var maxX = Math.Max(minX, workingArea.Right - menuSize.Width - edgePadding);
-        var minY = workingArea.Top + edgePadding;
-        var maxY = Math.Max(minY, workingArea.Bottom - menuSize.Height - edgePadding);
-        x = Math.Clamp(x, minX, maxX);
-        y = Math.Clamp(y, minY, maxY);
-
-        // Showing at an absolute screen position keeps the regular ToolStrip
-        // auto-close behavior without an auxiliary owner window.
-        _contextMenu.Show(x, y);
-    }
-
-    private void SetMenuIcon(ToolStripMenuItem item, int resourceId)
-    {
-        using var icon = ShellIconLoader.Load(resourceId);
-        if (icon is null)
-            return;
-
-        using var source = icon.ToBitmap();
-        var image = new Bitmap(source, new Size(16, 16));
-        _menuImages.Add(image);
-        item.Image = image;
+            switch (selectedCommand)
+            {
+                case NativePopupMenu.ConnectNow:
+                    await ScanAndConnectAsync(manual: true);
+                    break;
+                case NativePopupMenu.AutoConnect:
+                    _settings.AutoConnect = !_settings.AutoConnect;
+                    SaveSettings();
+                    if (_settings.AutoConnect)
+                        await ScanAndConnectAsync(manual: false);
+                    else
+                        SetStatus("Auto-connect paused");
+                    break;
+                case NativePopupMenu.Brightness:
+                    await RunBrightnessAsync();
+                    break;
+                case NativePopupMenu.StartMirror:
+                    await LaunchMirrorAsync();
+                    break;
+                case NativePopupMenu.ClipboardSync:
+                    await SetClipboardSyncAsync(!_settings.ClipboardSyncEnabled, saveSetting: true);
+                    break;
+                case NativePopupMenu.Settings:
+                    ShowSettings();
+                    break;
+                case NativePopupMenu.Exit:
+                    ExitThread();
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"Could not display the native tray menu: {ex}");
+            MessageBox.Show($"Could not display the tray menu.{Environment.NewLine}{Environment.NewLine}{ex.Message}",
+                "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            _nativeMenuOpen = false;
+        }
     }
 
     private void ShowSettings()
@@ -923,7 +868,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         if (_isDisposed)
             return;
-        _statusItem.Text = text.Length > 80 ? text[..77] + "…" : text;
+        _statusText = text.Length > 80 ? text[..77] + "…" : text;
         var tooltip = "ADB Buddy: " + text;
         _trayIcon.Text = tooltip.Length > 63 ? tooltip[..63] : tooltip;
     }
@@ -1159,11 +1104,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _clipboardWatcher = null;
         StopClipboardScrcpy();
         _quickActions?.Close();
-        _contextMenu.Close();
-        _contextMenu.Dispose();
-        foreach (var image in _menuImages)
-            image.Dispose();
-        _menuImages.Clear();
+        _trayMenuOwner.Dispose();
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
         Log("ADB Buddy exited.");
@@ -1171,6 +1112,167 @@ internal sealed class TrayApplicationContext : ApplicationContext
     }
 
     private sealed record ProcessResult(int ExitCode, string StdOut, string StdErr);
+}
+
+internal sealed class TrayMenuOwnerWindow : NativeWindow, IDisposable
+{
+    private const int WsPopup = unchecked((int)0x80000000);
+    private const int WsVisible = 0x10000000;
+    private const int WsExToolWindow = 0x00000080;
+    private const int WsExLayered = 0x00080000;
+    private const int WsExTransparent = 0x00000020;
+    private const uint LwaAlpha = 0x00000002;
+    private bool _disposed;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetLayeredWindowAttributes(
+        IntPtr hwnd, uint colorKey, byte alpha, uint flags);
+
+    public TrayMenuOwnerWindow()
+    {
+        // A 1x1 fully transparent tool window gives TrackPopupMenuEx a real,
+        // foreground-capable owner without creating any taskbar/Alt-Tab UI.
+        var parameters = new CreateParams
+        {
+            Caption = "ADB Buddy native tray menu owner",
+            X = 0,
+            Y = 0,
+            Width = 1,
+            Height = 1,
+            Style = WsPopup | WsVisible,
+            ExStyle = WsExToolWindow | WsExLayered | WsExTransparent
+        };
+        CreateHandle(parameters);
+
+        if (!SetLayeredWindowAttributes(Handle, 0, 0, LwaAlpha))
+        {
+            var error = Marshal.GetLastWin32Error();
+            DestroyHandle();
+            throw new InvalidOperationException(
+                $"Could not initialize the invisible tray-menu owner window (Win32 error {error}).");
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        if (Handle != IntPtr.Zero)
+            DestroyHandle();
+    }
+}
+
+internal sealed class NativePopupMenu : IDisposable
+{
+    private const uint MfString = 0x00000000;
+    private const uint MfGrayed = 0x00000001;
+    private const uint MfChecked = 0x00000008;
+    private const uint MfSeparator = 0x00000800;
+
+    private const uint TpmRightButton = 0x0002;
+    private const uint TpmBottomAlign = 0x0020;
+    private const uint TpmNoNotify = 0x0080;
+    private const uint TpmReturnCommand = 0x0100;
+    private const uint TpmWorkArea = 0x10000;
+    private const uint WmNull = 0x0000;
+
+    public const uint ConnectNow = 1001;
+    public const uint AutoConnect = 1002;
+    public const uint Brightness = 1003;
+    public const uint StartMirror = 1004;
+    public const uint ClipboardSync = 1005;
+    public const uint Settings = 1006;
+    public const uint Exit = 1007;
+
+    private readonly IntPtr _handle;
+    private bool _disposed;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr CreatePopupMenu();
+
+    [DllImport("user32.dll", EntryPoint = "AppendMenuW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool AppendMenu(
+        IntPtr menu, uint flags, UIntPtr itemId, string? itemText);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyMenu(IntPtr menu);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetForegroundWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll", EntryPoint = "TrackPopupMenuEx", SetLastError = true)]
+    private static extern uint TrackPopupMenuEx(
+        IntPtr menu, uint flags, int x, int y, IntPtr owner, IntPtr parameters);
+
+    [DllImport("user32.dll", EntryPoint = "PostMessageW", SetLastError = true)]
+    private static extern bool PostMessage(
+        IntPtr hwnd, uint message, UIntPtr wParam, IntPtr lParam);
+
+    public NativePopupMenu()
+    {
+        _handle = CreatePopupMenu();
+        if (_handle == IntPtr.Zero)
+            throw new InvalidOperationException(
+                $"Windows could not create the tray menu (Win32 error {Marshal.GetLastWin32Error()}).");
+    }
+
+    public void AddItem(uint commandId, string text, bool isChecked = false)
+    {
+        var flags = MfString | (isChecked ? MfChecked : 0);
+        Append(flags, commandId, text);
+    }
+
+    public void AddDisabledItem(string text) => Append(MfString | MfGrayed, 0, text);
+
+    public void AddSeparator() => Append(MfSeparator, 0, null);
+
+    public uint TrackAt(IntPtr owner, int x, int y)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (owner == IntPtr.Zero)
+            throw new InvalidOperationException("The tray menu owner window is unavailable.");
+
+        // Required Win32 notification-icon menu lifecycle:
+        // foreground owner -> TrackPopupMenuEx -> post WM_NULL after it returns.
+        if (!SetForegroundWindow(owner) && GetForegroundWindow() != owner)
+            throw new InvalidOperationException("Windows did not activate the tray menu owner.");
+
+        const uint flags = TpmRightButton | TpmBottomAlign |
+                           TpmNoNotify | TpmReturnCommand | TpmWorkArea;
+        var selected = TrackPopupMenuEx(_handle, flags, x, y, owner, IntPtr.Zero);
+
+        if (!PostMessage(owner, WmNull, UIntPtr.Zero, IntPtr.Zero))
+        {
+            var error = Marshal.GetLastWin32Error();
+            throw new InvalidOperationException(
+                $"Could not complete the tray menu activation cycle (Win32 error {error}).");
+        }
+
+        return selected;
+    }
+
+    private void Append(uint flags, uint commandId, string? text)
+    {
+        if (_disposed)
+            throw new ObjectDisposedException(nameof(NativePopupMenu));
+
+        if (!AppendMenu(_handle, flags, new UIntPtr(commandId), text))
+            throw new InvalidOperationException(
+                $"Windows could not add a tray menu item (Win32 error {Marshal.GetLastWin32Error()}).");
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        if (_handle != IntPtr.Zero && !DestroyMenu(_handle))
+            Debug.WriteLine($"DestroyMenu failed: {Marshal.GetLastWin32Error()}");
+    }
 }
 
 internal sealed class ClipboardWatcher : NativeWindow, IDisposable
