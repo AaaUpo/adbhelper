@@ -31,7 +31,7 @@ You do not pair using the connection port. _adb-tls-pairing._tcp is used only fo
   - Wi-Fi mirroring — launches scrcpy for the currently selected ADB device. It works over USB as well as Wi-Fi.
 - Right-click the tray icon — opens a standard Windows popup menu. It is placed to the right of and above the pointer when screen space allows, uses the system's normal outside-click dismissal, and includes connection, auto-connect, Brightness, scrcpy mirroring, clipboard sync, Settings, and Exit controls. The menu uses standard Windows text and checkmarks; no custom menu icons are applied.
 - Clipboard sync (PC ↔ phone) — enables automatic text clipboard synchronization. Windows clipboard text is sent to Android when the clipboard changes; scrcpy handles Android-to-Windows updates. The background scrcpy process has no video, audio, window, or console.
-- Settings — edit the target IP, optional exact device serial, adb/scrcpy paths, mirror arguments, startup setting, and open the log.
+- Settings — a modeless General / Shortcuts window. It explains each setting on hover, accepts an scrcpy folder or executable path, and keeps the tray menu available while open. The mirror-arguments box accepts one space-separated command line and wraps visually. The footer displays the app label `ver1`.
 
 ### Clipboard helper
 
@@ -41,15 +41,11 @@ Clipboard synchronization currently handles plain text up to 16,000 characters. 
 
 ## scrcpy mirror arguments
 
-The default mirror arguments are one per line:
+The default mirror arguments are stored and shown as one space-separated line:
 
-    --gamepad=uhid
-    --no-audio
-    --no-mouse-hover
-    --keep-active
-    --background-color=000
+    --gamepad=uhid --no-audio --no-mouse-hover --keep-active --background-color=000
 
-Edit them in Settings. ADB Buddy uses scrcpy-noconsole.vbs with wscript.exe when that script is beside scrcpy.exe, preventing the console window from appearing. Otherwise it starts scrcpy.exe with Windows console creation disabled.
+Edit them in Settings. The arguments box wraps visually but is parsed as one command line; use quotes around values containing spaces. In the Shortcuts tab, you can change scrcpy's shortcut modifier (the MOD key). scrcpy does not support remapping individual shortcut actions. ADB Buddy uses scrcpy-noconsole.vbs with wscript.exe when that script is beside scrcpy.exe, preventing the console window from appearing. Otherwise it starts scrcpy.exe with Windows console creation disabled.
 
 ## Build a standalone executable
 

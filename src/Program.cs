@@ -1152,6 +1152,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _clipboardWatcher = null;
         StopClipboardScrcpy();
         _quickActions?.Close();
+        _settingsForm?.Close();
+        _settingsForm = null;
         _trayMenuOwner.Dispose();
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
@@ -1620,7 +1622,7 @@ internal sealed class SettingsForm : Form
             Padding = new Padding(4)
         };
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 248));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 150));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 112));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
 
@@ -1834,8 +1836,7 @@ internal sealed class SettingsForm : Form
             Text = title,
             Dock = DockStyle.Fill,
             Padding = new Padding(9, 12, 9, 8),
-            ForeColor = Color.FromArgb(43, 57, 75),
-            AutoScroll = true
+            ForeColor = Color.FromArgb(43, 57, 75)
         };
         var table = new TableLayoutPanel
         {
@@ -1868,7 +1869,9 @@ internal sealed class SettingsForm : Form
             item.Controls.Add(action);
             table.Controls.Add(item, 0, table.Controls.Count);
         }
-        group.Controls.Add(table);
+        var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
+        scroll.Controls.Add(table);
+        group.Controls.Add(scroll);
         return group;
     }
 
