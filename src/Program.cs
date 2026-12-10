@@ -1189,7 +1189,7 @@ internal sealed class QuickActionsForm : Form
         TopMost = true;
         BackColor = SystemColors.Control;
         Padding = new Padding(6);
-        ClientSize = new Size(200, 96);
+        ClientSize = new Size(200, 108);
 
         var panel = new FlowLayoutPanel
         {
@@ -1217,8 +1217,8 @@ internal sealed class QuickActionsForm : Form
         var button = new Button
         {
             Text = caption,
-            Width = 90,
-            Height = 82,
+            Width = 88,
+            Height = 88,
             Margin = new Padding(2),
             FlatStyle = FlatStyle.Flat,
             TextImageRelation = TextImageRelation.ImageAboveText,
