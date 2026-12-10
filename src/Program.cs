@@ -1808,7 +1808,9 @@ internal sealed class SettingsForm : Form
             ("Copy / cut / paste", "MOD + C / X / V"),
             ("Inject PC clipboard text", "MOD + Shift + V"),
             ("Keyboard settings (HID only)", "MOD + K"),
-            ("FPS counter", "MOD + I")
+            ("FPS counter", "MOD + I"),
+            ("Install APK by drag and drop", "Drop an .apk file onto the scrcpy window"),
+            ("Push file by drag and drop", "Drop a non-APK file onto the scrcpy window")
         });
         list.Controls.Add(important, 0, 0);
         list.Controls.Add(others, 1, 0);
@@ -1817,7 +1819,7 @@ internal sealed class SettingsForm : Form
         var note = new Label
         {
             Dock = DockStyle.Fill,
-            Text = "Only the MOD key can be changed here; scrcpy defines the individual key and mouse actions.",
+            Text = "Only the MOD key can be changed here; scrcpy defines individual actions. For double-press shortcuts such as MOD + N twice, keep MOD held and press N twice before releasing.",
             ForeColor = Color.FromArgb(105, 116, 130),
             TextAlign = ContentAlignment.MiddleLeft
         };
