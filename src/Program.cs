@@ -35,11 +35,7 @@ internal sealed class AppSettings
     public string AdbPath { get; set; } = "";
     public string ScrcpyPath { get; set; } = "";
     public string MirrorArguments { get; set; } =
-        "--gamepad=uhid" + Environment.NewLine +
-        "--no-audio" + Environment.NewLine +
-        "--no-mouse-hover" + Environment.NewLine +
-        "--keep-active" + Environment.NewLine +
-        "--background-color=000";
+        "--gamepad=uhid --no-audio --no-mouse-hover --keep-active --background-color=000";
     public bool AutoConnect { get; set; } = true;
     public bool StartWithWindows { get; set; }
     public bool ClipboardSyncEnabled { get; set; }
@@ -400,7 +396,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
             var args = new List<string> { "--serial", _currentSerial };
             var customArgs = ParseCommandLine(_settings.MirrorArguments);
-            var shortcutModifier = _settings.ShortcutModifier.Trim();
+            var shortcutModifier = _settings.ShortcutModifier?.Trim() ?? "";
             for (var i = 0; i < customArgs.Count; i++)
             {
                 var arg = customArgs[i];
@@ -1848,6 +1844,7 @@ internal sealed class SettingsForm : Form
         };
         foreach (var entry in entries)
         {
+            table.RowStyles.Add(new RowStyle(SizeType.Absolute, 39));
             var item = new Panel { Dock = DockStyle.Top, Height = 39, Padding = new Padding(2, 2, 2, 2) };
             var action = new Label
             {
