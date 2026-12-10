@@ -91,6 +91,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private Process? _clipboardScrcpyProcess;
     private ClipboardWatcher? _clipboardWatcher;
     private QuickActionsForm? _quickActions;
+    private ContextMenuAnchorForm? _contextMenuAnchor;
     private bool _suppressMenuEvents;
     private bool _isDisposed;
 
@@ -167,15 +168,16 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             Icon = ShellIconLoader.Load(310) ?? (Icon)SystemIcons.Application.Clone(),
             Text = "ADB Buddy: starting",
-            ContextMenuStrip = _contextMenu,
             Visible = true
         };
-        // The native NotifyIcon context-menu integration handles right-click placement
-        // and dismissal. Only intercept left-click for the compact quick-action panel.
+        // Handle both clicks ourselves so the context menu can use an explicit
+        // right-of-pointer position instead of the shell's edge-flipped tray placement.
         _trayIcon.MouseClick += (_, e) =>
         {
             if (e.Button == MouseButtons.Left)
                 ShowQuickActions();
+            else if (e.Button == MouseButtons.Right)
+                ShowContextMenuBesideCursor();
         };
 
         _timer = new System.Windows.Forms.Timer { Interval = 5000 };
@@ -801,17 +803,65 @@ internal sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
-        _quickActions = new QuickActionsForm(LaunchMirrorAsync, RunBrightnessAsync);
+        _quickActions = new QuickActionsForm(RunBrightnessAsync, LaunchMirrorAsync);
         var cursor = Cursor.Position;
         var screen = Screen.FromPoint(cursor).WorkingArea;
+
+        // Keep the previous vertical behavior: above the pointer, or below it
+        // when there is not enough room. Only the horizontal position is centered.
         var x = cursor.X - (_quickActions.Width / 2);
-        var y = cursor.Y - (_quickActions.Height / 2);
+        var y = cursor.Y - _quickActions.Height - 10;
+        if (y < screen.Top)
+            y = cursor.Y + 10;
+
         x = Math.Clamp(x, screen.Left, Math.Max(screen.Left, screen.Right - _quickActions.Width));
         y = Math.Clamp(y, screen.Top, Math.Max(screen.Top, screen.Bottom - _quickActions.Height));
+
         _quickActions.FormClosed += (_, _) => _quickActions = null;
         _quickActions.Location = new Point(x, y);
         _quickActions.Show();
         _quickActions.Activate();
+    }
+
+    private void ShowContextMenuBesideCursor()
+    {
+        if (_contextMenu.Visible)
+            return;
+
+        var cursor = Cursor.Position;
+        var workingArea = Screen.FromPoint(cursor).WorkingArea;
+        var preferredSize = _contextMenu.GetPreferredSize(Size.Empty);
+
+        // The menu's left edge is deliberately placed to the right of the pointer.
+        // The vertical position is clamped, but the X coordinate is not flipped left.
+        var x = cursor.X + 8;
+        var y = cursor.Y - (preferredSize.Height / 2);
+        y = Math.Clamp(y, workingArea.Top,
+            Math.Max(workingArea.Top, workingArea.Bottom - preferredSize.Height));
+
+        _contextMenuAnchor?.Close();
+        _contextMenuAnchor?.Dispose();
+        var anchor = new ContextMenuAnchorForm(new Point(x - 1, y));
+        _contextMenuAnchor = anchor;
+
+        ToolStripDropDownClosedEventHandler? closeHandler = null;
+        closeHandler = (_, _) =>
+        {
+            _contextMenu.Closed -= closeHandler;
+            if (ReferenceEquals(_contextMenuAnchor, anchor))
+                _contextMenuAnchor = null;
+            if (!anchor.IsDisposed)
+                anchor.Close();
+            anchor.Dispose();
+        };
+        _contextMenu.Closed += closeHandler;
+
+        anchor.Show();
+        _contextMenu.Show(anchor, Point.Empty, ToolStripDropDownDirection.Right);
+
+        // Explicitly set the final screen position after WinForms has created the
+        // popup window, preventing its automatic left-side fallback.
+        _contextMenu.Location = new Point(x, y);
     }
 
     private void SetMenuIcon(ToolStripMenuItem item, int resourceId)
@@ -1110,6 +1160,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _clipboardWatcher = null;
         StopClipboardScrcpy();
         _quickActions?.Close();
+        _contextMenu.Close();
+        _contextMenuAnchor?.Close();
+        _contextMenuAnchor?.Dispose();
+        _contextMenuAnchor = null;
         _contextMenu.Dispose();
         foreach (var image in _menuImages)
             image.Dispose();
@@ -1192,9 +1246,36 @@ internal sealed class ClipboardWatcher : NativeWindow, IDisposable
     }
 }
 
+internal sealed class ContextMenuAnchorForm : Form
+{
+    private const int WsExToolWindow = 0x00000080;
+
+    public ContextMenuAnchorForm(Point location)
+    {
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        ShowIcon = false;
+        StartPosition = FormStartPosition.Manual;
+        Location = location;
+        ClientSize = new Size(1, 1);
+        Opacity = 0;
+        TopMost = true;
+    }
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var parameters = base.CreateParams;
+            parameters.ExStyle |= WsExToolWindow;
+            return parameters;
+        }
+    }
+}
+
 internal sealed class QuickActionsForm : Form
 {
-    public QuickActionsForm(Func<Task> mirrorAction, Func<Task> brightnessAction)
+    public QuickActionsForm(Func<Task> brightnessAction, Func<Task> mirrorAction)
     {
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
@@ -1206,22 +1287,39 @@ internal sealed class QuickActionsForm : Form
         Padding = new Padding(6);
         ClientSize = new Size(200, 108);
 
-        var panel = new FlowLayoutPanel
+        // Equal-width columns center both actions symmetrically in the panel.
+        var panel = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
+            ColumnCount = 2,
+            RowCount = 1,
             Padding = System.Windows.Forms.Padding.Empty,
             Margin = System.Windows.Forms.Padding.Empty
         };
-        panel.Controls.Add(CreateActionButton("Wi-Fi mirroring", 310, SystemIcons.Application, mirrorAction));
-        panel.Controls.Add(CreateActionButton("Brightness", 322, SystemIcons.Information, brightnessAction));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+        panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        panel.Controls.Add(CreateActionButton("Brightness", 322, SystemIcons.Information, brightnessAction), 0, 0);
+        panel.Controls.Add(CreateActionButton("Wi-Fi mirroring", 310, SystemIcons.Application, mirrorAction), 1, 0);
         Controls.Add(panel);
 
         Deactivate += (_, _) =>
         {
-            if (!IsDisposed)
-                BeginInvoke(new Action(Close));
+            if (IsDisposed || !IsHandleCreated)
+                return;
+
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    if (!IsDisposed && !ContainsFocus)
+                        Close();
+                }));
+            }
+            catch (InvalidOperationException)
+            {
+                // The form was already closing as it lost activation.
+            }
         };
     }
 
@@ -1232,9 +1330,8 @@ internal sealed class QuickActionsForm : Form
         var button = new Button
         {
             Text = caption,
-            Width = 88,
-            Height = 88,
-            Margin = new Padding(2),
+            Dock = DockStyle.Fill,
+            Margin = new Padding(3, 4, 3, 4),
             FlatStyle = FlatStyle.Flat,
             TextImageRelation = TextImageRelation.ImageAboveText,
             ImageAlign = ContentAlignment.MiddleCenter,
