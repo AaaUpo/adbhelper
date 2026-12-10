@@ -43,6 +43,7 @@ internal sealed class AppSettings
     public bool AutoConnect { get; set; } = true;
     public bool StartWithWindows { get; set; }
     public bool ClipboardSyncEnabled { get; set; }
+    public string ShortcutModifier { get; set; } = "";
 }
 
 internal sealed record DiscoveredAdbService(string Instance, string Ip, int Port)
@@ -87,6 +88,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private Process? _clipboardScrcpyProcess;
     private ClipboardWatcher? _clipboardWatcher;
     private QuickActionsForm? _quickActions;
+    private SettingsForm? _settingsForm;
     private string _statusText = "Starting…";
     private bool _nativeMenuOpen;
     private bool _isDisposed;
@@ -398,6 +400,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
             var args = new List<string> { "--serial", _currentSerial };
             var customArgs = ParseCommandLine(_settings.MirrorArguments);
+            var shortcutModifier = _settings.ShortcutModifier.Trim();
             for (var i = 0; i < customArgs.Count; i++)
             {
                 var arg = customArgs[i];
@@ -411,8 +414,22 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 if (arg.StartsWith("--serial=", StringComparison.OrdinalIgnoreCase))
                     continue;
 
+                if (!string.IsNullOrWhiteSpace(shortcutModifier)
+                    && string.Equals(arg, "--shortcut-mod", StringComparison.OrdinalIgnoreCase))
+                {
+                    i++;
+                    continue;
+                }
+
+                if (!string.IsNullOrWhiteSpace(shortcutModifier)
+                    && arg.StartsWith("--shortcut-mod=", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
                 args.Add(arg);
             }
+
+            if (!string.IsNullOrWhiteSpace(shortcutModifier))
+                args.Add("--shortcut-mod=" + shortcutModifier);
 
             var startInfo = CreateScrcpyStartInfo(tools, useNoConsoleScript: true);
             foreach (var arg in args)
@@ -690,7 +707,17 @@ internal sealed class TrayApplicationContext : ApplicationContext
         string? executable = null;
         string? script = null;
 
-        if (configured is not null && File.Exists(configured))
+        if (configured is not null && Directory.Exists(configured))
+        {
+            var folder = Path.GetFullPath(configured);
+            var folderExe = Path.Combine(folder, "scrcpy.exe");
+            var folderScript = Path.Combine(folder, "scrcpy-noconsole.vbs");
+            if (File.Exists(folderExe))
+                executable = folderExe;
+            if (File.Exists(folderScript))
+                script = folderScript;
+        }
+        else if (configured is not null && File.Exists(configured))
         {
             if (string.Equals(Path.GetExtension(configured), ".vbs", StringComparison.OrdinalIgnoreCase))
             {
@@ -764,8 +791,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
             menu.AddItem(NativePopupMenu.ConnectNow, "Connect now");
             menu.AddItem(NativePopupMenu.AutoConnect, "Auto-connect", isChecked: _settings.AutoConnect);
             menu.AddSeparator();
-            menu.AddItem(NativePopupMenu.Brightness, "Brightness");
             menu.AddItem(NativePopupMenu.StartMirror, "Start scrcpy mirror");
+            menu.AddItem(NativePopupMenu.Brightness, "Brightness");
             menu.AddItem(NativePopupMenu.ClipboardSync, "Clipboard sync (PC ↔ phone)",
                 isChecked: _settings.ClipboardSyncEnabled);
             menu.AddSeparator();
@@ -822,10 +849,30 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     private void ShowSettings()
     {
-        using var form = new SettingsForm(_settings, OpenLog);
-        if (form.ShowDialog() != DialogResult.OK)
+        if (_settingsForm is { IsDisposed: false })
+        {
+            if (_settingsForm.WindowState == FormWindowState.Minimized)
+                _settingsForm.WindowState = FormWindowState.Normal;
+            _settingsForm.Activate();
             return;
+        }
 
+        var form = new SettingsForm(_settings, OpenLog);
+        _settingsForm = form;
+        form.FormClosed += (_, _) =>
+        {
+            if (ReferenceEquals(_settingsForm, form))
+                _settingsForm = null;
+
+            if (form.DialogResult == DialogResult.OK)
+                ApplySettings(form);
+        };
+        form.Show();
+        form.Activate();
+    }
+
+    private void ApplySettings(SettingsForm form)
+    {
         var wasClipboardEnabled = _settings.ClipboardSyncEnabled;
         var wasStartupEnabled = _settings.StartWithWindows;
         var oldScrcpyPath = _settings.ScrcpyPath;
@@ -836,6 +883,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _settings.ScrcpyPath = form.ScrcpyPath;
         _settings.MirrorArguments = form.MirrorArguments;
         _settings.StartWithWindows = form.StartWithWindows;
+        _settings.ShortcutModifier = form.ShortcutModifier;
         SaveSettings();
 
         if (!string.Equals(oldScrcpyPath, _settings.ScrcpyPath, StringComparison.OrdinalIgnoreCase))
@@ -1429,149 +1477,470 @@ internal sealed class QuickActionsForm : Form
 
 internal sealed class SettingsForm : Form
 {
+    private const string AppVersion = "ver1";
+
     private readonly TextBox _ipText = new();
     private readonly TextBox _serialText = new();
     private readonly TextBox _adbText = new();
     private readonly TextBox _scrcpyText = new();
     private readonly TextBox _argumentsText = new();
     private readonly CheckBox _startupCheck = new();
+    private readonly ComboBox _shortcutModifier = new();
+    private readonly ToolTip _toolTip = new();
 
     public string TargetIp => _ipText.Text.Trim();
     public string DeviceSerial => _serialText.Text.Trim();
     public string AdbPath => _adbText.Text.Trim();
     public string ScrcpyPath => _scrcpyText.Text.Trim();
-    public string MirrorArguments => _argumentsText.Text;
+    public string MirrorArguments => Regex.Replace(_argumentsText.Text, @"[\r\n]+", " ").Trim();
     public bool StartWithWindows => _startupCheck.Checked;
+    public string ShortcutModifier => _shortcutModifier.SelectedValue?.ToString() ?? "";
 
     public SettingsForm(AppSettings settings, Action openLog)
     {
-        Text = "ADB Buddy settings";
+        Text = "ADB Buddy — Settings";
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterScreen;
-        MinimizeBox = false;
+        MinimizeBox = true;
         MaximizeBox = false;
         ShowInTaskbar = true;
-        ClientSize = new Size(720, 430);
+        ClientSize = new Size(820, 620);
+        MinimumSize = new Size(780, 590);
+        Font = new Font("Segoe UI", 9F);
+        BackColor = Color.FromArgb(245, 247, 250);
 
         _ipText.Text = settings.TargetIp;
         _serialText.Text = settings.DeviceSerial;
         _adbText.Text = settings.AdbPath;
         _scrcpyText.Text = settings.ScrcpyPath;
-        _argumentsText.Text = settings.MirrorArguments;
-        _startupCheck.Text = "Start with Windows";
+        _argumentsText.Text = Regex.Replace(settings.MirrorArguments ?? "", @"[\r\n]+", " ").Trim();
+        _startupCheck.Text = "Start ADB Buddy with Windows";
         _startupCheck.Checked = settings.StartWithWindows;
-        _argumentsText.Multiline = true;
-        _argumentsText.ScrollBars = ScrollBars.Vertical;
-        _argumentsText.AcceptsReturn = true;
-        _argumentsText.AcceptsTab = true;
 
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            Padding = new Padding(18, 14, 18, 12),
+            ColumnCount = 1,
+            RowCount = 3,
+            BackColor = BackColor
+        };
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
+
+        var header = new Panel { Dock = DockStyle.Fill };
+        var heading = new Label
+        {
+            Text = "ADB Buddy",
+            Font = new Font("Segoe UI Semibold", 15F),
+            ForeColor = Color.FromArgb(32, 43, 58),
+            AutoSize = true,
+            Location = new Point(2, 0)
+        };
+        var subtitle = new Label
+        {
+            Text = "Connection, mirroring and application preferences",
+            ForeColor = Color.FromArgb(105, 116, 130),
+            AutoSize = true,
+            Location = new Point(4, 27)
+        };
+        header.Controls.Add(heading);
+        header.Controls.Add(subtitle);
+        root.Controls.Add(header, 0, 0);
+
+        var tabs = new TabControl
+        {
+            Dock = DockStyle.Fill,
+            Font = new Font("Segoe UI", 9F),
+            Padding = new Point(14, 5)
+        };
+        var generalTab = new TabPage("General") { BackColor = Color.FromArgb(245, 247, 250), Padding = new Padding(12) };
+        var shortcutsTab = new TabPage("Shortcuts") { BackColor = Color.FromArgb(245, 247, 250), Padding = new Padding(12) };
+        tabs.TabPages.Add(generalTab);
+        tabs.TabPages.Add(shortcutsTab);
+        root.Controls.Add(tabs, 0, 1);
+
+        BuildGeneralPage(generalTab, settings, openLog);
+        BuildShortcutsPage(shortcutsTab, settings);
+
+        var footer = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 3,
+            RowCount = 1,
+            Padding = new Padding(0, 8, 0, 0)
+        };
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 95));
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 95));
+        var version = new Label
+        {
+            Text = AppVersion,
+            ForeColor = Color.FromArgb(120, 130, 143),
+            TextAlign = ContentAlignment.MiddleLeft,
+            Dock = DockStyle.Fill
+        };
+        var cancel = new Button { Text = "Cancel", Dock = DockStyle.Fill, DialogResult = DialogResult.Cancel };
+        var save = new Button { Text = "Save", Dock = DockStyle.Fill };
+        save.Click += (_, _) =>
+        {
+            if (!string.IsNullOrWhiteSpace(TargetIp)
+                && (!IPAddress.TryParse(TargetIp, out var address) || address.AddressFamily != AddressFamily.InterNetwork))
+            {
+                MessageBox.Show(this, "Enter a valid IPv4 address, or leave the field empty.",
+                    "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                DialogResult = DialogResult.None;
+                _ipText.Focus();
+                return;
+            }
+
+            DialogResult = DialogResult.OK;
+            Close();
+        };
+        cancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
+        footer.Controls.Add(version, 0, 0);
+        footer.Controls.Add(cancel, 1, 0);
+        footer.Controls.Add(save, 2, 0);
+        root.Controls.Add(footer, 0, 2);
+
+        Controls.Add(root);
+        AcceptButton = save;
+        CancelButton = cancel;
+        _toolTip.SetToolTip(tabs, "Switch between general settings and the scrcpy keyboard/mouse shortcut reference.");
+    }
+
+    private void BuildGeneralPage(TabPage page, AppSettings settings, Action openLog)
+    {
         var layout = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            Padding = new Padding(12),
-            ColumnCount = 3,
-            RowCount = 7
+            ColumnCount = 1,
+            RowCount = 4,
+            Padding = new Padding(4)
         };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 180));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 90));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 248));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 150));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
 
-        AddRow(layout, 0, "Phone IPv4 (optional)", _ipText);
-        AddRow(layout, 1, "Device serial (optional)", _serialText);
-        AddRow(layout, 2, "adb.exe (optional)", _adbText, "adb.exe");
-        AddRow(layout, 3, "scrcpy.exe / no-console VBS", _scrcpyText, "scrcpy.exe");
-
-        layout.Controls.Add(new Label
+        var connection = new GroupBox
         {
-            Text = "Mirror arguments (one per line or space-separated)",
-            TextAlign = ContentAlignment.TopLeft,
+            Text = "Device and tool locations",
             Dock = DockStyle.Fill,
-            Padding = new Padding(0, 5, 0, 0)
-        }, 0, 4);
-        layout.Controls.Add(_argumentsText, 1, 4);
-        layout.SetColumnSpan(_argumentsText, 2);
+            Padding = new Padding(12, 10, 12, 8),
+            ForeColor = Color.FromArgb(43, 57, 75)
+        };
+        var fields = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 3,
+            RowCount = 4,
+            Padding = new Padding(4, 6, 4, 2)
+        };
+        fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 178));
+        fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 116));
+        for (var i = 0; i < 4; i++)
+            fields.RowStyles.Add(new RowStyle(SizeType.Absolute, 43));
+
+        AddField(fields, 0, "Phone IPv4 address", _ipText,
+            "Optional. The phone's local IPv4 address. Used to prefer the matching existing ADB connection and to filter wireless debugging discovery.");
+        AddField(fields, 1, "Device serial", _serialText,
+            "Optional. Exact serial from 'adb devices -l'. Use this when more than one Android device is connected.");
+        AddPathField(fields, 2, "adb.exe location", _adbText, "Browse…", BrowseAdb,
+            "Optional. Full path to adb.exe. Leave blank to use adb.exe from your Windows PATH.");
+        AddPathField(fields, 3, "scrcpy folder or file", _scrcpyText, "Browse folder…", BrowseScrcpyFolder,
+            "Optional. Select the folder containing scrcpy.exe, or enter a full path to scrcpy.exe / scrcpy-noconsole.vbs. Leave blank to search PATH.");
+        connection.Controls.Add(fields);
+
+        var mirror = new GroupBox
+        {
+            Text = "Mirror launch arguments",
+            Dock = DockStyle.Fill,
+            Padding = new Padding(12, 10, 12, 8),
+            ForeColor = Color.FromArgb(43, 57, 75)
+        };
+        _argumentsText.Dock = DockStyle.Fill;
+        _argumentsText.Multiline = true;
+        _argumentsText.WordWrap = true;
+        _argumentsText.ScrollBars = ScrollBars.Vertical;
+        _argumentsText.AcceptsReturn = false;
+        _argumentsText.AcceptsTab = false;
+        _argumentsText.Font = new Font("Consolas", 9F);
+        mirror.Controls.Add(_argumentsText);
+        _toolTip.SetToolTip(_argumentsText,
+            "Arguments passed to scrcpy when mirroring starts. Enter them on one line, separated by spaces. Quotes keep values containing spaces together. The box wraps visually and is three text lines tall.");
+
+        var mirrorHelp = new Label
+        {
+            Text = "One line, space-separated. Quotes are supported; the text wraps here for readability.",
+            Dock = DockStyle.Fill,
+            ForeColor = Color.FromArgb(105, 116, 130),
+            TextAlign = ContentAlignment.MiddleLeft
+        };
 
         var options = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
             FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false
+            WrapContents = false,
+            Padding = new Padding(2, 7, 0, 0)
         };
+        _startupCheck.AutoSize = true;
+        _startupCheck.Margin = new Padding(2, 5, 28, 0);
+        _toolTip.SetToolTip(_startupCheck,
+            "When enabled, Windows starts ADB Buddy automatically after you sign in. This does not start scrcpy unless your normal auto-connect / mirroring actions do so.");
         options.Controls.Add(_startupCheck);
-        var logButton = new Button { Text = "View log", Width = 90, Height = 28 };
+        var logButton = new Button { Text = "Open log", Width = 104, Height = 29, Margin = new Padding(0, 0, 0, 0) };
         logButton.Click += (_, _) => openLog();
+        _toolTip.SetToolTip(logButton, "Open the diagnostic log in Notepad. Useful when ADB or scrcpy fails to start.");
         options.Controls.Add(logButton);
-        layout.Controls.Add(options, 0, 5);
-        layout.SetColumnSpan(options, 3);
 
-        var buttons = new FlowLayoutPanel
-        {
-            FlowDirection = FlowDirection.RightToLeft,
-            Dock = DockStyle.Fill
-        };
-        var ok = new Button { Text = "Save", DialogResult = System.Windows.Forms.DialogResult.OK, Width = 90 };
-        var cancel = new Button { Text = "Cancel", DialogResult = System.Windows.Forms.DialogResult.Cancel, Width = 90 };
-        ok.Click += (_, _) =>
-        {
-            if (!string.IsNullOrWhiteSpace(TargetIp)
-                && (!IPAddress.TryParse(TargetIp, out var address) || address.AddressFamily != AddressFamily.InterNetwork))
-            {
-                MessageBox.Show("Enter a valid IPv4 address, or leave the field empty.",
-                    "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                DialogResult = System.Windows.Forms.DialogResult.None;
-            }
-        };
-        buttons.Controls.Add(ok);
-        buttons.Controls.Add(cancel);
-        layout.Controls.Add(buttons, 0, 6);
-        layout.SetColumnSpan(buttons, 3);
-
-        Controls.Add(layout);
-        AcceptButton = ok;
-        CancelButton = cancel;
+        layout.Controls.Add(connection, 0, 0);
+        layout.Controls.Add(mirror, 0, 1);
+        layout.Controls.Add(mirrorHelp, 0, 2);
+        layout.Controls.Add(options, 0, 3);
+        page.Controls.Add(layout);
     }
 
-    private static void AddRow(TableLayoutPanel layout, int row, string labelText, TextBox textBox, string? expectedFile = null)
+    private void BuildShortcutsPage(TabPage page, AppSettings settings)
     {
-        layout.Controls.Add(new Label
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 4,
+            Padding = new Padding(4)
+        };
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 74));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+
+        var intro = new Label
+        {
+            Dock = DockStyle.Fill,
+            Text = "scrcpy keyboard and mouse shortcuts. MOD means the shortcut modifier selected below.",
+            ForeColor = Color.FromArgb(75, 88, 105),
+            TextAlign = ContentAlignment.MiddleLeft
+        };
+        layout.Controls.Add(intro, 0, 0);
+
+        var modifierRow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Padding = new Padding(0, 5, 0, 0)
+        };
+        var modifierLabel = new Label
+        {
+            Text = "Shortcut modifier:",
+            AutoSize = true,
+            Margin = new Padding(0, 7, 10, 0)
+        };
+        _shortcutModifier.DropDownStyle = ComboBoxStyle.DropDownList;
+        _shortcutModifier.Width = 245;
+        _shortcutModifier.Items.Add(new ModifierChoice("Scrcpy default (left Alt or left Windows)", ""));
+        _shortcutModifier.Items.Add(new ModifierChoice("Left Ctrl", "lctrl"));
+        _shortcutModifier.Items.Add(new ModifierChoice("Right Ctrl", "rctrl"));
+        _shortcutModifier.Items.Add(new ModifierChoice("Left Alt", "lalt"));
+        _shortcutModifier.Items.Add(new ModifierChoice("Right Alt", "ralt"));
+        _shortcutModifier.Items.Add(new ModifierChoice("Left Windows", "lsuper"));
+        _shortcutModifier.Items.Add(new ModifierChoice("Right Windows", "rsuper"));
+        _shortcutModifier.DisplayMember = nameof(ModifierChoice.Label);
+        _shortcutModifier.ValueMember = nameof(ModifierChoice.Value);
+        var selected = -1;
+        for (var i = 0; i < _shortcutModifier.Items.Count; i++)
+        {
+            if (_shortcutModifier.Items[i] is ModifierChoice choice
+                && string.Equals(choice.Value, settings.ShortcutModifier, StringComparison.OrdinalIgnoreCase))
+            {
+                selected = i;
+                break;
+            }
+        }
+        _shortcutModifier.SelectedIndex = selected >= 0 ? selected : 0;
+        _toolTip.SetToolTip(_shortcutModifier,
+            "Changes the modifier used for every MOD+key scrcpy shortcut. Individual shortcut keys cannot be remapped by scrcpy itself.");
+        modifierRow.Controls.Add(modifierLabel);
+        modifierRow.Controls.Add(_shortcutModifier);
+        layout.Controls.Add(modifierRow, 0, 1);
+
+        var list = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            Padding = new Padding(0, 6, 0, 0)
+        };
+        list.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        list.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+
+        var important = CreateShortcutSection("MOST IMPORTANT", new[]
+        {
+            ("Home", "MOD + H  |  Middle-click"),
+            ("Back", "MOD + B  |  MOD + Backspace  |  Right-click"),
+            ("Recent apps", "MOD + S  |  4th mouse button"),
+            ("Turn display off (keep mirroring)", "MOD + O"),
+            ("Turn display on", "MOD + Shift + O"),
+            ("Reset video capture / encoding", "MOD + Shift + R"),
+            ("Fullscreen", "MOD + F  |  F11"),
+            ("Power on when screen is off", "Right-click"),
+            ("Pinch-to-zoom / rotate", "Ctrl + left-click and drag"),
+            ("Rotate the Android display", "MOD + R"),
+            ("Tilt vertically", "Shift + left-click and drag"),
+            ("Tilt horizontally", "Ctrl + Shift + left-click and drag")
+        });
+        var others = CreateShortcutSection("OTHERS", new[]
+        {
+            ("Quit scrcpy", "MOD + Q"),
+            ("Rotate mirror left / right", "MOD + Left / Right"),
+            ("Flip mirror horizontally / vertically", "MOD + Shift + arrows"),
+            ("Pause / resume video", "MOD + Z  |  MOD + Shift + Z"),
+            ("Pixel-perfect window size", "MOD + G"),
+            ("Remove black borders", "MOD + W  |  Double-click black border"),
+            ("Android menu", "MOD + M"),
+            ("Volume up / down", "MOD + Up / Down"),
+            ("Power button", "MOD + P"),
+            ("Notification panel", "MOD + N  |  5th mouse button"),
+            ("Quick Settings panel", "MOD + N twice"),
+            ("Collapse panels", "MOD + Shift + N"),
+            ("Copy / cut / paste", "MOD + C / X / V"),
+            ("Inject PC clipboard text", "MOD + Shift + V"),
+            ("Keyboard settings (HID only)", "MOD + K"),
+            ("FPS counter", "MOD + I")
+        });
+        list.Controls.Add(important, 0, 0);
+        list.Controls.Add(others, 1, 0);
+        layout.Controls.Add(list, 0, 2);
+
+        var note = new Label
+        {
+            Dock = DockStyle.Fill,
+            Text = "Only the MOD key can be changed here; scrcpy defines the individual key and mouse actions.",
+            ForeColor = Color.FromArgb(105, 116, 130),
+            TextAlign = ContentAlignment.MiddleLeft
+        };
+        layout.Controls.Add(note, 0, 3);
+        page.Controls.Add(layout);
+    }
+
+    private static GroupBox CreateShortcutSection(string title, (string Action, string Keys)[] entries)
+    {
+        var group = new GroupBox
+        {
+            Text = title,
+            Dock = DockStyle.Fill,
+            Padding = new Padding(9, 12, 9, 8),
+            ForeColor = Color.FromArgb(43, 57, 75),
+            AutoScroll = true
+        };
+        var table = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            ColumnCount = 1,
+            RowCount = entries.Length,
+            Padding = new Padding(3)
+        };
+        foreach (var entry in entries)
+        {
+            var item = new Panel { Dock = DockStyle.Top, Height = 39, Padding = new Padding(2, 2, 2, 2) };
+            var action = new Label
+            {
+                Text = entry.Action,
+                Dock = DockStyle.Top,
+                Height = 17,
+                Font = new Font("Segoe UI Semibold", 8.5F),
+                ForeColor = Color.FromArgb(43, 57, 75)
+            };
+            var keys = new Label
+            {
+                Text = entry.Keys,
+                Dock = DockStyle.Top,
+                Height = 17,
+                Font = new Font("Consolas", 8F),
+                ForeColor = Color.FromArgb(83, 101, 122)
+            };
+            item.Controls.Add(keys);
+            item.Controls.Add(action);
+            table.Controls.Add(item, 0, table.Controls.Count);
+        }
+        group.Controls.Add(table);
+        return group;
+    }
+
+    private void AddField(TableLayoutPanel layout, int row, string labelText, TextBox textBox, string description)
+    {
+        var label = new Label
         {
             Text = labelText,
+            Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleLeft,
-            Dock = DockStyle.Fill
-        }, 0, row);
+            ForeColor = Color.FromArgb(53, 67, 84)
+        };
+        textBox.Dock = DockStyle.Fill;
+        textBox.Margin = new Padding(3, 7, 8, 7);
+        layout.Controls.Add(label, 0, row);
         layout.Controls.Add(textBox, 1, row);
-
-        if (expectedFile is null)
-        {
-            layout.SetColumnSpan(textBox, 2);
-            return;
-        }
-
-        var browse = new Button { Text = "Browse…", Dock = DockStyle.Fill };
-        browse.Click += (_, _) => Browse(textBox, expectedFile);
-        layout.Controls.Add(browse, 2, row);
+        layout.SetColumnSpan(textBox, 2);
+        _toolTip.SetToolTip(label, description);
+        _toolTip.SetToolTip(textBox, description);
     }
 
-    private static void Browse(TextBox target, string expectedFile)
+    private void AddPathField(TableLayoutPanel layout, int row, string labelText, TextBox textBox,
+        string buttonText, Action browse, string description)
+    {
+        var label = new Label
+        {
+            Text = labelText,
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            ForeColor = Color.FromArgb(53, 67, 84)
+        };
+        textBox.Dock = DockStyle.Fill;
+        textBox.Margin = new Padding(3, 7, 8, 7);
+        var button = new Button { Text = buttonText, Dock = DockStyle.Fill, Margin = new Padding(0, 5, 0, 5) };
+        button.Click += (_, _) => browse();
+        layout.Controls.Add(label, 0, row);
+        layout.Controls.Add(textBox, 1, row);
+        layout.Controls.Add(button, 2, row);
+        _toolTip.SetToolTip(label, description);
+        _toolTip.SetToolTip(textBox, description);
+        _toolTip.SetToolTip(button, description);
+    }
+
+    private void BrowseAdb()
     {
         using var dialog = new OpenFileDialog
         {
-            Filter = expectedFile == "scrcpy.exe"
-                ? "scrcpy.exe or scrcpy-noconsole.vbs|scrcpy.exe;scrcpy-noconsole.vbs|Executable / script files|*.exe;*.vbs|All files (*.*)|*.*"
-                : $"{expectedFile}|{expectedFile}|Executable files (*.exe)|*.exe|All files (*.*)|*.*",
-            FileName = expectedFile,
+            Filter = "adb.exe|adb.exe|Executable files (*.exe)|*.exe|All files (*.*)|*.*",
+            FileName = "adb.exe",
             CheckFileExists = true,
-            Title = $"Select {expectedFile}"
+            Title = "Select adb.exe"
         };
-        if (dialog.ShowDialog() == DialogResult.OK)
-            target.Text = dialog.FileName;
+        if (dialog.ShowDialog(this) == DialogResult.OK)
+            _adbText.Text = dialog.FileName;
+    }
+
+    private void BrowseScrcpyFolder()
+    {
+        using var dialog = new FolderBrowserDialog
+        {
+            Description = "Select the folder containing scrcpy.exe",
+            UseDescriptionForTitle = true,
+            ShowNewFolderButton = false,
+            SelectedPath = Directory.Exists(_scrcpyText.Text) ? _scrcpyText.Text : ""
+        };
+        if (dialog.ShowDialog(this) == DialogResult.OK)
+            _scrcpyText.Text = dialog.SelectedPath;
+    }
+
+    private sealed record ModifierChoice(string Label, string Value)
+    {
+        public override string ToString() => Label;
     }
 }
 
