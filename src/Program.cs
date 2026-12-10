@@ -1394,8 +1394,8 @@ internal sealed class SettingsForm : Form
 
 internal static class ShellIconLoader
 {
-    [DllImport("shell32.dll", EntryPoint = "ExtractIconExW", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern uint ExtractIconEx(string file, int iconIndex, IntPtr[]? largeIcons, IntPtr[]? smallIcons, uint iconCount);
+    [DllImport("shell32.dll", EntryPoint = "ExtractIconExW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern uint ExtractIconEx(string file, int iconIndex, [Out] IntPtr[] largeIcons, [Out] IntPtr[] smallIcons, uint iconCount);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool DestroyIcon(IntPtr handle);
