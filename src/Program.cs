@@ -77,6 +77,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private readonly ToolStripMenuItem _statusItem;
     private readonly ToolStripMenuItem _autoConnectItem;
     private readonly ToolStripMenuItem _clipboardSyncItem;
+    private readonly List<Image> _menuImages = new();
     private readonly System.Windows.Forms.Timer _timer;
     private readonly SemaphoreSlim _scanGate = new(1, 1);
     private readonly SemaphoreSlim _clipboardSendGate = new(1, 1);
@@ -128,6 +129,18 @@ internal sealed class TrayApplicationContext : ApplicationContext
         };
         _contextMenu.Items.Add(_autoConnectItem);
 
+        _contextMenu.Items.Add(new ToolStripSeparator());
+
+        var brightnessMenuItem = new ToolStripMenuItem("Brightness");
+        SetMenuIcon(brightnessMenuItem, 322);
+        brightnessMenuItem.Click += async (_, _) => await RunBrightnessAsync();
+        _contextMenu.Items.Add(brightnessMenuItem);
+
+        var mirrorMenuItem = new ToolStripMenuItem("Start scrcpy mirror");
+        SetMenuIcon(mirrorMenuItem, 310);
+        mirrorMenuItem.Click += async (_, _) => await LaunchMirrorAsync();
+        _contextMenu.Items.Add(mirrorMenuItem);
+
         _clipboardSyncItem = new ToolStripMenuItem("Clipboard sync (PC ↔ phone)")
         {
             CheckOnClick = true,
@@ -154,14 +167,15 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             Icon = ShellIconLoader.Load(310) ?? (Icon)SystemIcons.Application.Clone(),
             Text = "ADB Buddy: starting",
+            ContextMenuStrip = _contextMenu,
             Visible = true
         };
+        // The native NotifyIcon context-menu integration handles right-click placement
+        // and dismissal. Only intercept left-click for the compact quick-action panel.
         _trayIcon.MouseClick += (_, e) =>
         {
             if (e.Button == MouseButtons.Left)
                 ShowQuickActions();
-            else if (e.Button == MouseButtons.Right)
-                ShowContextMenuBesideCursor();
         };
 
         _timer = new System.Windows.Forms.Timer { Interval = 5000 };
@@ -787,13 +801,11 @@ internal sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
-        _quickActions = new QuickActionsForm(RunBrightnessAsync, LaunchMirrorAsync);
+        _quickActions = new QuickActionsForm(LaunchMirrorAsync, RunBrightnessAsync);
         var cursor = Cursor.Position;
         var screen = Screen.FromPoint(cursor).WorkingArea;
-        var x = cursor.X + 10;
-        var y = cursor.Y - _quickActions.Height - 10;
-        if (y < screen.Top)
-            y = cursor.Y + 10;
+        var x = cursor.X - (_quickActions.Width / 2);
+        var y = cursor.Y - (_quickActions.Height / 2);
         x = Math.Clamp(x, screen.Left, Math.Max(screen.Left, screen.Right - _quickActions.Width));
         y = Math.Clamp(y, screen.Top, Math.Max(screen.Top, screen.Bottom - _quickActions.Height));
         _quickActions.FormClosed += (_, _) => _quickActions = null;
@@ -802,18 +814,16 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _quickActions.Activate();
     }
 
-    private void ShowContextMenuBesideCursor()
+    private void SetMenuIcon(ToolStripMenuItem item, int resourceId)
     {
-        var cursor = Cursor.Position;
-        var screen = Screen.FromPoint(cursor).WorkingArea;
-        var preferred = _contextMenu.GetPreferredSize(Size.Empty);
-        var x = cursor.X + 8;
-        if (x + preferred.Width > screen.Right)
-            x = cursor.X - preferred.Width - 8;
-        var y = cursor.Y - Math.Max(0, preferred.Height / 2);
-        x = Math.Clamp(x, screen.Left, Math.Max(screen.Left, screen.Right - preferred.Width));
-        y = Math.Clamp(y, screen.Top, Math.Max(screen.Top, screen.Bottom - preferred.Height));
-        _contextMenu.Show(x, y);
+        using var icon = ShellIconLoader.Load(resourceId);
+        if (icon is null)
+            return;
+
+        using var source = icon.ToBitmap();
+        var image = new Bitmap(source, new Size(16, 16));
+        _menuImages.Add(image);
+        item.Image = image;
     }
 
     private void ShowSettings()
@@ -1101,6 +1111,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
         StopClipboardScrcpy();
         _quickActions?.Close();
         _contextMenu.Dispose();
+        foreach (var image in _menuImages)
+            image.Dispose();
+        _menuImages.Clear();
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
         Log("ADB Buddy exited.");
@@ -1181,10 +1194,12 @@ internal sealed class ClipboardWatcher : NativeWindow, IDisposable
 
 internal sealed class QuickActionsForm : Form
 {
-    public QuickActionsForm(Func<Task> brightnessAction, Func<Task> mirrorAction)
+    public QuickActionsForm(Func<Task> mirrorAction, Func<Task> brightnessAction)
     {
-        FormBorderStyle = FormBorderStyle.FixedToolWindow;
+        FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
+        ShowIcon = false;
+        ControlBox = false;
         StartPosition = FormStartPosition.Manual;
         TopMost = true;
         BackColor = SystemColors.Control;
@@ -1199,8 +1214,8 @@ internal sealed class QuickActionsForm : Form
             Padding = System.Windows.Forms.Padding.Empty,
             Margin = System.Windows.Forms.Padding.Empty
         };
-        panel.Controls.Add(CreateActionButton("Brightness", 322, SystemIcons.Information, brightnessAction));
         panel.Controls.Add(CreateActionButton("Wi-Fi mirroring", 310, SystemIcons.Application, mirrorAction));
+        panel.Controls.Add(CreateActionButton("Brightness", 322, SystemIcons.Information, brightnessAction));
         Controls.Add(panel);
 
         Deactivate += (_, _) =>
