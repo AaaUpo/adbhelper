@@ -295,7 +295,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 Log($"Connected to {mdnsService.Endpoint}. {FirstUsefulLine(connectResult.StdOut, connectResult.StdErr)}");
                 if (_settings.ClipboardSyncEnabled)
                 {
-                    await EnsureClipboardHelperInstalledAsync(adb, _currentSerial);
+                    await EnsureClipboardHelperInstalledAsync(adb, verified.Serial);
                     EnsureClipboardScrcpyRunning();
                 }
             }
@@ -1199,8 +1199,8 @@ internal sealed class QuickActionsForm : Form
             Padding = Padding.Empty,
             Margin = Padding.Empty
         };
-        panel.Controls.Add(CreateActionButton("Brightness", ShellIconLoader.Load(322), brightnessAction));
-        panel.Controls.Add(CreateActionButton("Wi-Fi mirroring", ShellIconLoader.Load(310), mirrorAction));
+        panel.Controls.Add(CreateActionButton("Brightness", 322, SystemIcons.Information, brightnessAction));
+        panel.Controls.Add(CreateActionButton("Wi-Fi mirroring", 310, SystemIcons.Application, mirrorAction));
         Controls.Add(panel);
 
         Deactivate += (_, _) =>
@@ -1210,8 +1210,10 @@ internal sealed class QuickActionsForm : Form
         };
     }
 
-    private static Button CreateActionButton(string caption, Icon? icon, Func<Task> action)
+    private static Button CreateActionButton(string caption, int resourceId, Icon fallbackIcon, Func<Task> action)
     {
+        using var icon = ShellIconLoader.Load(resourceId);
+        using var sourceBitmap = (icon ?? fallbackIcon).ToBitmap();
         var button = new Button
         {
             Text = caption,
@@ -1223,7 +1225,7 @@ internal sealed class QuickActionsForm : Form
             ImageAlign = ContentAlignment.MiddleCenter,
             TextAlign = ContentAlignment.BottomCenter,
             Font = new Font(SystemFonts.MessageBoxFont.FontFamily, 8.25f),
-            Image = icon is null ? null : new Bitmap(icon.ToBitmap(), new Size(32, 32))
+            Image = new Bitmap(sourceBitmap, new Size(32, 32))
         };
         button.FlatAppearance.BorderSize = 0;
         button.Click += async (_, _) =>
