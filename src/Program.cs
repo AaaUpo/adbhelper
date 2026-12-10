@@ -1407,7 +1407,7 @@ internal sealed class QuickActionsForm : Form
             TextImageRelation = TextImageRelation.ImageAboveText,
             ImageAlign = ContentAlignment.MiddleCenter,
             TextAlign = ContentAlignment.BottomCenter,
-            Font = new Font(SystemFonts.MessageBoxFont.FontFamily, 8.25f),
+            Font = new Font(SystemFonts.DefaultFont.FontFamily, 8.25f),
             Image = new Bitmap(sourceBitmap, new Size(32, 32))
         };
         button.FlatAppearance.BorderSize = 0;
