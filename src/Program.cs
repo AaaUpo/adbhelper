@@ -103,7 +103,11 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _logFile = Path.Combine(_appDirectory, "adb-buddy.log");
         _settings = LoadSettings();
 
-        _contextMenu = new ContextMenuStrip { RightToLeft = RightToLeft.No };
+        _contextMenu = new ContextMenuStrip
+        {
+            RightToLeft = RightToLeft.No,
+            AutoClose = true
+        };
         _statusItem = new ToolStripMenuItem("Starting…") { Enabled = false };
         _contextMenu.Items.Add(_statusItem);
         _contextMenu.Items.Add(new ToolStripSeparator());
@@ -830,18 +834,30 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
         var cursor = Cursor.Position;
         var workingArea = Screen.FromPoint(cursor).WorkingArea;
-        var preferredSize = _contextMenu.GetPreferredSize(Size.Empty);
+        var menuSize = _contextMenu.GetPreferredSize(Size.Empty);
 
-        // The menu's left edge is deliberately placed to the right of the pointer.
-        // The vertical position is clamped, but the X coordinate is not flipped left.
+        // Align the bottom of the menu with the pointer so the menu opens above it.
+        // Prefer the pointer's right side; use the left only when the monitor edge
+        // leaves too little room for the complete menu.
         var x = cursor.X + 8;
-        var y = cursor.Y - (preferredSize.Height / 2);
-        y = Math.Clamp(y, workingArea.Top,
-            Math.Max(workingArea.Top, workingArea.Bottom - preferredSize.Height));
+        if (x + menuSize.Width > workingArea.Right)
+            x = cursor.X - menuSize.Width - 8;
+
+        x = Math.Clamp(x, workingArea.Left,
+            Math.Max(workingArea.Left, workingArea.Right - menuSize.Width));
+
+        var direction = ToolStripDropDownDirection.Above;
+        var y = cursor.Y;
+        if (y - menuSize.Height < workingArea.Top)
+        {
+            // At the very top of a display there is no room above the pointer.
+            direction = ToolStripDropDownDirection.Below;
+            y = cursor.Y;
+        }
 
         _contextMenuAnchor?.Close();
         _contextMenuAnchor?.Dispose();
-        var anchor = new ContextMenuAnchorForm(new Point(x - 1, y));
+        var anchor = new ContextMenuAnchorForm(new Point(x, y));
         _contextMenuAnchor = anchor;
 
         ToolStripDropDownClosedEventHandler? closeHandler = null;
@@ -857,11 +873,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _contextMenu.Closed += closeHandler;
 
         anchor.Show();
-        _contextMenu.Show(anchor, Point.Empty, ToolStripDropDownDirection.Right);
-
-        // Explicitly set the final screen position after WinForms has created the
-        // popup window, preventing its automatic left-side fallback.
-        _contextMenu.Location = new Point(x, y);
+        _contextMenu.Show(anchor, Point.Empty, direction);
     }
 
     private void SetMenuIcon(ToolStripMenuItem item, int resourceId)
@@ -1259,7 +1271,8 @@ internal sealed class ContextMenuAnchorForm : Form
         Location = location;
         ClientSize = new Size(1, 1);
         Opacity = 0;
-        TopMost = true;
+        // A non-topmost tool window can own the popup without appearing in the
+        // taskbar or stealing clicks from the menu's normal auto-dismiss handling.
     }
 
     protected override CreateParams CreateParams
