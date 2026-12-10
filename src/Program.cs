@@ -709,9 +709,11 @@ internal sealed class TrayApplicationContext : ApplicationContext
             var folderExe = Path.Combine(folder, "scrcpy.exe");
             var folderScript = Path.Combine(folder, "scrcpy-noconsole.vbs");
             if (File.Exists(folderExe))
+            {
                 executable = folderExe;
-            if (File.Exists(folderScript))
-                script = folderScript;
+                if (File.Exists(folderScript))
+                    script = folderScript;
+            }
         }
         else if (configured is not null && File.Exists(configured))
         {
@@ -1938,6 +1940,13 @@ internal sealed class SettingsForm : Form
         };
         if (dialog.ShowDialog(this) == DialogResult.OK)
             _scrcpyText.Text = dialog.SelectedPath;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+            _toolTip.Dispose();
+        base.Dispose(disposing);
     }
 
     private sealed record ModifierChoice(string Label, string Value)
