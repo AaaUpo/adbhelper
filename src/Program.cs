@@ -91,7 +91,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private Process? _clipboardScrcpyProcess;
     private ClipboardWatcher? _clipboardWatcher;
     private QuickActionsForm? _quickActions;
-    private ContextMenuAnchorForm? _contextMenuAnchor;
     private bool _suppressMenuEvents;
     private bool _isDisposed;
 
@@ -835,45 +834,33 @@ internal sealed class TrayApplicationContext : ApplicationContext
         var cursor = Cursor.Position;
         var workingArea = Screen.FromPoint(cursor).WorkingArea;
         var menuSize = _contextMenu.GetPreferredSize(Size.Empty);
+        const int edgePadding = 8;
+        const int cursorGap = 8;
 
-        // Align the bottom of the menu with the pointer so the menu opens above it.
-        // Prefer the pointer's right side; use the left only when the monitor edge
-        // leaves too little room for the complete menu.
-        var x = cursor.X + 8;
-        if (x + menuSize.Width > workingArea.Right)
-            x = cursor.X - menuSize.Width - 8;
+        // Place the complete menu above the pointer. If the pointer is too close
+        // to the top edge, put the menu below it rather than clipping it.
+        var y = cursor.Y - menuSize.Height - cursorGap;
+        if (y < workingArea.Top + edgePadding)
+            y = cursor.Y + cursorGap;
 
-        x = Math.Clamp(x, workingArea.Left,
-            Math.Max(workingArea.Left, workingArea.Right - menuSize.Width));
+        // Prefer the right of the pointer, flipping only if the menu would cross
+        // the right working-area boundary.
+        var x = cursor.X + cursorGap;
+        if (x + menuSize.Width > workingArea.Right - edgePadding)
+            x = cursor.X - menuSize.Width - cursorGap;
 
-        var direction = ToolStripDropDownDirection.Above;
-        var y = cursor.Y;
-        if (y - menuSize.Height < workingArea.Top)
-        {
-            // At the very top of a display there is no room above the pointer.
-            direction = ToolStripDropDownDirection.Below;
-            y = cursor.Y;
-        }
+        // Keep a visible margin from all monitor edges, including when the pointer
+        // is near a corner or the popup is wider/taller than the available space.
+        var minX = workingArea.Left + edgePadding;
+        var maxX = Math.Max(minX, workingArea.Right - menuSize.Width - edgePadding);
+        var minY = workingArea.Top + edgePadding;
+        var maxY = Math.Max(minY, workingArea.Bottom - menuSize.Height - edgePadding);
+        x = Math.Clamp(x, minX, maxX);
+        y = Math.Clamp(y, minY, maxY);
 
-        _contextMenuAnchor?.Close();
-        _contextMenuAnchor?.Dispose();
-        var anchor = new ContextMenuAnchorForm(new Point(x, y));
-        _contextMenuAnchor = anchor;
-
-        ToolStripDropDownClosedEventHandler? closeHandler = null;
-        closeHandler = (_, _) =>
-        {
-            _contextMenu.Closed -= closeHandler;
-            if (ReferenceEquals(_contextMenuAnchor, anchor))
-                _contextMenuAnchor = null;
-            if (!anchor.IsDisposed)
-                anchor.Close();
-            anchor.Dispose();
-        };
-        _contextMenu.Closed += closeHandler;
-
-        anchor.Show();
-        _contextMenu.Show(anchor, Point.Empty, direction);
+        // Showing at an absolute screen position keeps the regular ToolStrip
+        // auto-close behavior without an auxiliary owner window.
+        _contextMenu.Show(x, y);
     }
 
     private void SetMenuIcon(ToolStripMenuItem item, int resourceId)
@@ -1173,9 +1160,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
         StopClipboardScrcpy();
         _quickActions?.Close();
         _contextMenu.Close();
-        _contextMenuAnchor?.Close();
-        _contextMenuAnchor?.Dispose();
-        _contextMenuAnchor = null;
         _contextMenu.Dispose();
         foreach (var image in _menuImages)
             image.Dispose();
@@ -1255,34 +1239,6 @@ internal sealed class ClipboardWatcher : NativeWindow, IDisposable
         _debounce.Dispose();
         RemoveClipboardFormatListener(Handle);
         DestroyHandle();
-    }
-}
-
-internal sealed class ContextMenuAnchorForm : Form
-{
-    private const int WsExToolWindow = 0x00000080;
-
-    public ContextMenuAnchorForm(Point location)
-    {
-        FormBorderStyle = FormBorderStyle.None;
-        ShowInTaskbar = false;
-        ShowIcon = false;
-        StartPosition = FormStartPosition.Manual;
-        Location = location;
-        ClientSize = new Size(1, 1);
-        Opacity = 0;
-        // A non-topmost tool window can own the popup without appearing in the
-        // taskbar or stealing clicks from the menu's normal auto-dismiss handling.
-    }
-
-    protected override CreateParams CreateParams
-    {
-        get
-        {
-            var parameters = base.CreateParams;
-            parameters.ExStyle |= WsExToolWindow;
-            return parameters;
-        }
     }
 }
 
