@@ -1196,8 +1196,8 @@ internal sealed class QuickActionsForm : Form
             Dock = DockStyle.Fill,
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false,
-            Padding = Padding.Empty,
-            Margin = Padding.Empty
+            Padding = System.Windows.Forms.Padding.Empty,
+            Margin = System.Windows.Forms.Padding.Empty
         };
         panel.Controls.Add(CreateActionButton("Brightness", 322, SystemIcons.Information, brightnessAction));
         panel.Controls.Add(CreateActionButton("Wi-Fi mirroring", 310, SystemIcons.Application, mirrorAction));
@@ -1333,8 +1333,8 @@ internal sealed class SettingsForm : Form
             FlowDirection = FlowDirection.RightToLeft,
             Dock = DockStyle.Fill
         };
-        var ok = new Button { Text = "Save", DialogResult = DialogResult.OK, Width = 90 };
-        var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Width = 90 };
+        var ok = new Button { Text = "Save", DialogResult = System.Windows.Forms.DialogResult.OK, Width = 90 };
+        var cancel = new Button { Text = "Cancel", DialogResult = System.Windows.Forms.DialogResult.Cancel, Width = 90 };
         ok.Click += (_, _) =>
         {
             if (!string.IsNullOrWhiteSpace(TargetIp)
@@ -1342,7 +1342,7 @@ internal sealed class SettingsForm : Form
             {
                 MessageBox.Show("Enter a valid IPv4 address, or leave the field empty.",
                     "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                DialogResult = DialogResult.None;
+                DialogResult = System.Windows.Forms.DialogResult.None;
             }
         };
         buttons.Controls.Add(ok);
