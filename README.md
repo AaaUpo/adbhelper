@@ -1,87 +1,78 @@
 # ADB Buddy (Windows tray app)
 
-ADB Buddy watches Android's wireless-debugging mDNS service and runs `adb connect <phone-ip>:<current-port>` whenever the phone advertises a new port. It is designed for the Android Wireless debugging feature (the TLS service), not for legacy `adb tcpip 5555`.
+ADB Buddy is a small Windows tray app for connecting to an Android phone with ADB, opening scrcpy, and synchronizing text clipboard contents in both directions.
 
-**Default phone address:** `192.168.1.141` (editable from the tray menu).
-
-## Why there is no Android APK
-
-The Android device already advertises its current ADB TLS connection port as `_adb-tls-connect._tcp`. The Windows ADB client can discover that record using `adb mdns services`. A second Android app would need extra privileges such as Shizuku, and would duplicate data already being broadcast by Android. A fixed `5555` setup is a separate, legacy transport and is not necessary here.
+The app reuses an existing ADB device connection first. That includes USB connections and existing Wi-Fi connections such as 192.168.1.141:5555. It only tries the current Wireless debugging mDNS endpoint when no suitable ADB device is already connected.
 
 ## Requirements
 
 - Windows 10 or 11.
-- Android 11 or newer with **Developer options → Wireless debugging** enabled.
-- Android SDK Platform-Tools (`adb.exe`). The app searches the usual Android SDK location and `PATH`, or you can point it to `adb.exe` in Settings.
-- Optional: scrcpy in `PATH` or a path to `scrcpy.exe` in Settings.
-- The phone and PC must be on the same Wi-Fi network, and the network must pass mDNS multicast traffic.
+- Android with USB debugging or Wireless debugging enabled.
+- Android SDK Platform-Tools (adb.exe).
+- Optional: scrcpy. ADB Buddy searches PATH, or you can select scrcpy.exe / scrcpy-noconsole.vbs in Settings.
+- For wireless auto-discovery, the phone and PC must be on the same Wi-Fi network and the network must pass mDNS multicast traffic.
 
 ## First-time setup
 
-1. On the phone, enable **Developer options → Wireless debugging** and allow it on your home Wi-Fi network.
-2. Pair the PC once using the pairing port/code shown by the phone:
-   - `adb pair PHONE_IP:PAIRING_PORT`
-   - Enter the pairing code from the phone.
-3. Verify the PC sees a connection service:
-   - `adb mdns services`
-   - Look for a row containing `_adb-tls-connect._tcp` and `192.168.1.141:<port>`.
-4. Start ADB Buddy. It will poll mDNS every five seconds and connect to the currently advertised port. Pairing normally persists until you forget the PC or revoke ADB authorizations on the phone.
+1. Enable USB debugging or Wireless debugging on the phone.
+2. Authorize this PC in the Android debugging prompt.
+3. Start ADB Buddy. By default, it looks for the phone at 192.168.1.141; change this in Settings if needed.
+4. For Wireless debugging, pair once using the pairing port and code shown on the phone:
+   - adb pair PHONE_IP:PAIRING_PORT
+   - Enter the code shown by Android.
+5. The app reuses a connected ADB transport. If none exists, it looks for _adb-tls-connect._tcp and connects to the currently advertised port.
 
-You do **not** pair using the connection port. The `_adb-tls-pairing._tcp` service is temporary and is only for the one-time pairing flow; the app watches `_adb-tls-connect._tcp`.
+You do not pair using the connection port. _adb-tls-pairing._tcp is used only for the one-time pairing flow; the app watches _adb-tls-connect._tcp.
 
-## Build
+## Tray controls
 
-The project is a .NET 8 Windows Forms app. On a Windows machine with the .NET 8 SDK installed, run `publish.bat`. It creates a self-contained single-file build under `publish\AdbBuddy.exe`.
+- Left-click the tray icon — opens two square quick actions:
+  - Brightness — repeats Android brightness-down keycode 220 twenty times, expands Quick Settings, waits two seconds, then taps at (50, 50), matching the supplied batch-file sequence.
+  - Wi-Fi mirroring — launches scrcpy for the currently selected ADB device. It works over USB as well as Wi-Fi.
+- Right-click the tray icon — opens a standard Windows popup menu. It is placed to the right of and above the pointer when screen space allows, uses the system's normal outside-click dismissal, and includes connection, auto-connect, Brightness, scrcpy mirroring, clipboard sync, Settings, and Exit controls. The menu uses standard Windows text and checkmarks; no custom menu icons are applied.
+- Clipboard sync (PC ↔ phone) — enables automatic text clipboard synchronization. Windows clipboard text is sent to Android when the clipboard changes; scrcpy handles Android-to-Windows updates. The background scrcpy process has no video, audio, window, or console.
+- Settings — a modeless General / Shortcuts window. It explains each setting on hover, accepts an scrcpy folder or executable path, and keeps the tray menu available while open. The mirror-arguments box accepts one space-separated command line and wraps visually. `ver2` includes a masked phone-unlock PIN field, an Unlock widget button, and separate controls to hide widget buttons or the entire widget.
 
-```bat
-publish.bat
-```
+### Phone unlock quick action
 
-Then copy `publish\AdbBuddy.exe` anywhere and run it. The app lives in the system tray; right-click its tray icon for actions and settings.
+The optional numeric PIN is protected with Windows DPAPI for the current Windows user before it is written to the ADB Buddy settings file. The PIN is never written to the log or passed to ADB as literal text: the Unlock quick action wakes the display, swipes to the PIN screen, waits for the keypad animation, then sends numeric Android key events. A wrong PIN can still be rejected by the phone's own lock-screen policy. Leave the PIN field blank to keep an existing PIN, or use the clear-PIN checkbox to remove it.
 
-## Tray menu
+The left-click widget can independently hide Unlock, Brightness, or Mirror. Disabling all three automatically disables the widget; the right-click menu actions remain available.
 
-- **Connect now** — immediately discover and connect.
-- **Auto-connect** — poll mDNS every five seconds while enabled.
-- **Start clipboard-only scrcpy** — starts scrcpy with `--no-video --no-audio --no-window`, keeping the control/clipboard connection without opening the phone video window. This requires a scrcpy build that supports these options.
-- **Start scrcpy mirror** — opens the normal scrcpy window.
-- **Settings** — change the phone IPv4 or executable paths.
-- **Start with Windows** — adds/removes the app from the current user's Windows startup registry key.
-- **Open log** — opens `%APPDATA%\AdbBuddy\adb-buddy.log`.
+### Clipboard helper
+
+Android does not provide a reliable general-purpose adb shell command for setting the system clipboard on current Android releases. When clipboard sync is enabled, ADB Buddy installs a tiny companion APK using the already-authorized ADB connection. The companion has no launcher screen; ADB starts a transparent/no-display activity to write text to Android's clipboard. It is built by the repository's GitHub Actions workflow and embedded inside AdbBuddy.exe.
+
+Clipboard synchronization currently handles plain text up to 16,000 characters. Clipboard data is sensitive: copying PC text to Android makes it available in the Android clipboard, where apps with clipboard access may read it. Avoid using the feature for passwords or other secrets.
+
+## scrcpy mirror arguments
+
+The default mirror arguments are stored and shown as one space-separated line:
+
+    --gamepad=uhid --no-audio --no-mouse-hover --keep-active --background-color=000
+
+Edit them in Settings. The arguments box wraps visually but is parsed as one command line; use quotes around values containing spaces. In the Shortcuts tab, you can change scrcpy's shortcut modifier (the MOD key). scrcpy does not support remapping individual shortcut actions. ADB Buddy uses scrcpy-noconsole.vbs with wscript.exe when that script is beside scrcpy.exe, preventing the console window from appearing. Otherwise it starts scrcpy.exe with Windows console creation disabled.
+
+## Build a standalone executable
+
+Use the repository's Actions tab and run Build self-contained Windows app. The workflow builds the Android clipboard helper first, embeds it in the Windows app, and publishes AdbBuddy.exe as the AdbBuddy-win-x64 artifact. The PC where you run the finished executable does not need the .NET or Android SDK.
+
+A local Windows build needs .NET 8. To include PC-to-phone clipboard writing, build the debug helper APK under android/app and place it at src/Resources/AdbBuddyClipboard.apk before running publish.bat.
 
 ## Troubleshooting
 
-### `adb mdns services` does not show `_adb-tls-connect._tcp`
+### Wireless debugging is not discovered
 
-- Make sure Wireless debugging is enabled on the phone and that both devices are on the same Wi-Fi.
-- Update Android SDK Platform-Tools.
-- Run `adb mdns services` from a terminal. If it is empty, the app cannot discover the port either.
-- Some guest Wi-Fi networks, access points with client isolation, VLANs, VPNs, or firewall rules block mDNS multicast. Allow local-network discovery / UDP multicast between the devices.
-- On recent Platform-Tools, `adb server-status` reports `mdns_enabled`. If it is false, enable mDNS for ADB and restart the server as described in the Android developer documentation.
+Run adb mdns services in a terminal and check for _adb-tls-connect._tcp. If it is empty, the app cannot discover the current wireless port either. Guest Wi-Fi, access-point client isolation, VLAN separation, VPNs, or router multicast filtering can block mDNS. An already-connected USB or Wi-Fi ADB transport still works without mDNS.
 
-### The service is visible, but connection fails
+### More than one device is connected
 
-- Pair the PC with the phone again if you revoked authorizations or selected **Forget** under the phone's paired devices.
-- Confirm the phone's IP in Settings matches the configured IP in ADB Buddy.
-- Make sure Windows Firewall allows `adb.exe` on your Private network.
+Set Device serial in Settings to the exact serial shown by adb devices -l. When this field is blank, ADB Buddy prefers an existing connection matching the configured phone IP, then an existing USB transport, and finally the first online device.
 
-### Clipboard-only mode
+### Clipboard sync
 
-The tray action uses:
+Enable Clipboard sync (PC ↔ phone) from the right-click menu. The first activation installs the companion helper over the selected ADB connection. Keep scrcpy installed to receive clipboard updates from Android. If scrcpy is missing, Windows-to-Android clipboard writes still work, but Android-to-Windows synchronization is unavailable.
 
-```bat
-scrcpy --serial 192.168.1.141:PORT --no-video --no-audio --no-window
-```
+### scrcpy opens a console
 
-The app substitutes the live port and the ADB serial it discovered. Clipboard synchronization depends on scrcpy's control connection and your scrcpy version/device support.
-
-## Notes
-
-- ADB Buddy does not turn Wireless debugging on or bypass Android's pairing/authentication. You still approve the PC once.
-- The app only connects to the configured IPv4 address (or the first discovered TLS service if the address is left blank).
-- No phone-side Shizuku permission is requested.
-
-
-## Build a standalone executable without installing .NET locally
-
-See [BUILD-WITHOUT-DOTNET.md](BUILD-WITHOUT-DOTNET.md). A GitHub Actions workflow is included under `.github/workflows`; GitHub builds the self-contained Windows x64 executable, so the .NET SDK is not needed on the PC that runs the app.
+Make sure scrcpy-noconsole.vbs is in the same folder as scrcpy.exe. You can also select the VBS file directly in Settings.

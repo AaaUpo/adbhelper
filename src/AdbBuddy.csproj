@@ -9,4 +9,9 @@
     <RootNamespace>AdbBuddy</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Resources\AdbBuddyClipboard.apk" Condition="Exists('Resources\AdbBuddyClipboard.apk')">
+      <LogicalName>AdbBuddy.Resources.AdbBuddyClipboard.apk</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
 </Project>
