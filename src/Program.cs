@@ -11,6 +11,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32;
@@ -40,6 +41,11 @@ internal sealed class AppSettings
     public bool StartWithWindows { get; set; }
     public bool ClipboardSyncEnabled { get; set; }
     public string ShortcutModifier { get; set; } = "";
+    public string EncryptedUnlockPin { get; set; } = "";
+    public bool DisableUnlockButton { get; set; }
+    public bool DisableBrightnessButton { get; set; }
+    public bool DisableMirrorButton { get; set; }
+    public bool DisableQuickActionsWidget { get; set; }
 }
 
 internal sealed record DiscoveredAdbService(string Instance, string Ip, int Port)
@@ -58,6 +64,7 @@ internal sealed record AdbDevice(string Serial, string State, string Details)
 }
 
 internal sealed record ScrcpyTools(string ExecutablePath, string? NoConsoleScriptPath);
+internal sealed record QuickActionDefinition(string Caption, string IconLibrary, int IconResourceId, Icon FallbackIcon, Func<Task> Action);
 
 internal sealed class TrayApplicationContext : ApplicationContext
 {
@@ -442,6 +449,90 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
+    private async Task UnlockPhoneAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_settings.EncryptedUnlockPin))
+        {
+            MessageBox.Show("No phone unlock PIN is saved. Set it in Settings first.",
+                "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            ShowSettings();
+            return;
+        }
+
+        char[]? pin = null;
+        try
+        {
+            await ScanAndConnectAsync(manual: true);
+            if (string.IsNullOrWhiteSpace(_currentSerial))
+                return;
+
+            pin = PinProtector.Unprotect(_settings.EncryptedUnlockPin);
+            if (pin.Length is < 4 or > 16 || pin.Any(ch => ch is < '0' or > '9'))
+                throw new InvalidOperationException("The saved PIN is invalid. Set it again in Settings.");
+
+            var adb = ResolveExecutable(_settings.AdbPath, "adb.exe")
+                      ?? throw new InvalidOperationException("adb.exe was not found.");
+
+            // Wake the display first, then swipe using the device's active display size.
+            await RunAdbForDeviceAsync(adb, _currentSerial, new[] { "shell", "input", "keyevent", "224" });
+            await Task.Delay(250);
+
+            var sizeResult = await RunAdbForDeviceAsync(adb, _currentSerial, new[] { "shell", "wm", "size" });
+            var (width, height) = ParseDisplaySize(sizeResult.StdOut);
+            var centerX = Math.Max(1, width / 2);
+            var startY = Math.Max(1, (int)Math.Round(height * 0.9375));
+            var endY = Math.Max(1, (int)Math.Round(height * 0.3125));
+
+            await RunAdbForDeviceAsync(adb, _currentSerial,
+                new[] { "shell", "input", "swipe", centerX.ToString(), startY.ToString(),
+                    centerX.ToString(), endY.ToString(), "50" });
+
+            // Let the lock-screen animation and PIN keypad settle before injecting digits.
+            await Task.Delay(500);
+
+            // Android keycodes 7..16 map to digits 0..9. PIN contents never enter logs
+            // or command text as a literal string.
+            var keyEvents = new List<string> { "shell", "input", "keyevent" };
+            foreach (var digit in pin)
+                keyEvents.Add((7 + (digit - '0')).ToString());
+            keyEvents.Add("66"); // Enter/confirm on lock screens that require it.
+
+            await RunAdbForDeviceAsync(adb, _currentSerial, keyEvents);
+            SetStatus("Phone unlock sequence sent");
+            Log($"Phone unlock key sequence sent to {_currentSerial}.");
+        }
+        catch (Exception ex)
+        {
+            Log($"Phone unlock failed: {ex.Message}");
+            MessageBox.Show($"Could not send the phone unlock sequence.{Environment.NewLine}{Environment.NewLine}{ex.Message}",
+                "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            if (pin is not null)
+                Array.Clear(pin);
+        }
+    }
+
+    private static (int Width, int Height) ParseDisplaySize(string output)
+    {
+        var matches = Regex.Matches(output ?? "",
+            @"(?:Physical|Override)\s+size:\s*(?<width>\d+)x(?<height>\d+)",
+            RegexOptions.IgnoreCase);
+
+        if (matches.Count == 0)
+            return (1080, 1920);
+
+        // wm size prints Physical first and Override second; use the last active size.
+        var match = matches[matches.Count - 1];
+        if (int.TryParse(match.Groups["width"].Value, out var width)
+            && int.TryParse(match.Groups["height"].Value, out var height)
+            && width > 0 && height > 0)
+            return (width, height);
+
+        return (1080, 1920);
+    }
+
     private async Task RunBrightnessAsync()
     {
         try
@@ -749,13 +840,27 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     private void ShowQuickActions()
     {
+        if (_settings.DisableQuickActionsWidget)
+            return;
+
         if (_quickActions is { IsDisposed: false })
         {
             _quickActions.Activate();
             return;
         }
 
-        _quickActions = new QuickActionsForm(RunBrightnessAsync, LaunchMirrorAsync);
+        var actions = new List<QuickActionDefinition>();
+        if (!_settings.DisableUnlockButton)
+            actions.Add(new QuickActionDefinition("Unlock", "imageres.dll", 82, SystemIcons.Shield, UnlockPhoneAsync));
+        if (!_settings.DisableBrightnessButton)
+            actions.Add(new QuickActionDefinition("Brightness", "shell32.dll", 322, SystemIcons.Information, RunBrightnessAsync));
+        if (!_settings.DisableMirrorButton)
+            actions.Add(new QuickActionDefinition("Wi-Fi mirroring", "shell32.dll", 310, SystemIcons.Application, LaunchMirrorAsync));
+
+        if (actions.Count == 0)
+            return;
+
+        _quickActions = new QuickActionsForm(actions);
         var cursor = Cursor.Position;
         var screen = Screen.FromPoint(cursor).WorkingArea;
 
@@ -882,6 +987,16 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _settings.MirrorArguments = form.MirrorArguments;
         _settings.StartWithWindows = form.StartWithWindows;
         _settings.ShortcutModifier = form.ShortcutModifier;
+        _settings.DisableUnlockButton = form.DisableUnlockButton;
+        _settings.DisableBrightnessButton = form.DisableBrightnessButton;
+        _settings.DisableMirrorButton = form.DisableMirrorButton;
+        _settings.DisableQuickActionsWidget = form.DisableQuickActionsWidget;
+
+        if (form.RemoveSavedUnlockPin && string.IsNullOrWhiteSpace(form.NewUnlockPin))
+            _settings.EncryptedUnlockPin = "";
+        else if (!string.IsNullOrWhiteSpace(form.NewUnlockPin))
+            _settings.EncryptedUnlockPin = PinProtector.Protect(form.NewUnlockPin);
+
         SaveSettings();
 
         if (!string.Equals(oldScrcpyPath, _settings.ScrcpyPath, StringComparison.OrdinalIgnoreCase))
@@ -1394,7 +1509,7 @@ internal sealed class ClipboardWatcher : NativeWindow, IDisposable
 
 internal sealed class QuickActionsForm : Form
 {
-    public QuickActionsForm(Func<Task> brightnessAction, Func<Task> mirrorAction)
+    public QuickActionsForm(IReadOnlyList<QuickActionDefinition> actions)
     {
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
@@ -1404,22 +1519,24 @@ internal sealed class QuickActionsForm : Form
         TopMost = true;
         BackColor = SystemColors.Control;
         Padding = new Padding(6);
-        ClientSize = new Size(200, 108);
+        ClientSize = new Size(12 + actions.Count * 96, 108);
 
-        // Equal-width columns center both actions symmetrically in the panel.
         var panel = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            ColumnCount = 2,
+            ColumnCount = actions.Count,
             RowCount = 1,
             Padding = System.Windows.Forms.Padding.Empty,
             Margin = System.Windows.Forms.Padding.Empty
         };
-        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
-        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+        var columnWidth = 100F / actions.Count;
+        for (var i = 0; i < actions.Count; i++)
+            panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, columnWidth));
         panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-        panel.Controls.Add(CreateActionButton("Brightness", 322, SystemIcons.Information, brightnessAction), 0, 0);
-        panel.Controls.Add(CreateActionButton("Wi-Fi mirroring", 310, SystemIcons.Application, mirrorAction), 1, 0);
+
+        for (var i = 0; i < actions.Count; i++)
+            panel.Controls.Add(CreateActionButton(actions[i]), i, 0);
+
         Controls.Add(panel);
 
         Deactivate += (_, _) =>
@@ -1442,13 +1559,13 @@ internal sealed class QuickActionsForm : Form
         };
     }
 
-    private static Button CreateActionButton(string caption, int resourceId, Icon fallbackIcon, Func<Task> action)
+    private static Button CreateActionButton(QuickActionDefinition action)
     {
-        using var icon = ShellIconLoader.Load(resourceId);
-        using var sourceBitmap = (icon ?? fallbackIcon).ToBitmap();
+        using var icon = ShellIconLoader.LoadFromLibrary(action.IconLibrary, action.IconResourceId);
+        using var sourceBitmap = (icon ?? action.FallbackIcon).ToBitmap();
         var button = new Button
         {
-            Text = caption,
+            Text = action.Caption,
             Dock = DockStyle.Fill,
             Margin = new Padding(3, 4, 3, 4),
             FlatStyle = FlatStyle.Flat,
@@ -1464,7 +1581,7 @@ internal sealed class QuickActionsForm : Form
             button.Enabled = false;
             try
             {
-                await action();
+                await action.Action();
             }
             finally
             {
@@ -1477,16 +1594,25 @@ internal sealed class QuickActionsForm : Form
 
 internal sealed class SettingsForm : Form
 {
-    private const string AppVersion = "ver1";
+    private const string AppVersion = "ver2";
 
     private readonly TextBox _ipText = new();
     private readonly TextBox _serialText = new();
     private readonly TextBox _adbText = new();
     private readonly TextBox _scrcpyText = new();
+    private readonly TextBox _pinText = new();
     private readonly TextBox _argumentsText = new();
+    private readonly CheckBox _removePinCheck = new();
+    private readonly CheckBox _disableUnlockCheck = new();
+    private readonly CheckBox _disableBrightnessCheck = new();
+    private readonly CheckBox _disableMirrorCheck = new();
+    private readonly CheckBox _disableWidgetCheck = new();
     private readonly CheckBox _startupCheck = new();
     private readonly ComboBox _shortcutModifier = new();
     private readonly ToolTip _toolTip = new();
+
+    private bool _updatingWidgetState;
+    private bool _widgetAutoDisabledByButtons;
 
     public string TargetIp => _ipText.Text.Trim();
     public string DeviceSerial => _serialText.Text.Trim();
@@ -1495,6 +1621,13 @@ internal sealed class SettingsForm : Form
     public string MirrorArguments => Regex.Replace(_argumentsText.Text, @"[\r\n]+", " ").Trim();
     public bool StartWithWindows => _startupCheck.Checked;
     public string ShortcutModifier => _shortcutModifier.SelectedValue?.ToString() ?? "";
+    public string NewUnlockPin => _pinText.Text;
+    public bool RemoveSavedUnlockPin => _removePinCheck.Checked;
+    public bool DisableUnlockButton => _disableUnlockCheck.Checked;
+    public bool DisableBrightnessButton => _disableBrightnessCheck.Checked;
+    public bool DisableMirrorButton => _disableMirrorCheck.Checked;
+    public bool DisableQuickActionsWidget => _disableWidgetCheck.Checked
+        || (_disableUnlockCheck.Checked && _disableBrightnessCheck.Checked && _disableMirrorCheck.Checked);
 
     public SettingsForm(AppSettings settings, Action openLog)
     {
@@ -1504,8 +1637,8 @@ internal sealed class SettingsForm : Form
         MinimizeBox = true;
         MaximizeBox = false;
         ShowInTaskbar = true;
-        ClientSize = new Size(820, 620);
-        MinimumSize = new Size(780, 590);
+        ClientSize = new Size(860, 700);
+        MinimumSize = new Size(820, 660);
         Font = new Font("Segoe UI", 9F);
         BackColor = Color.FromArgb(245, 247, 250);
 
@@ -1514,8 +1647,54 @@ internal sealed class SettingsForm : Form
         _adbText.Text = settings.AdbPath;
         _scrcpyText.Text = settings.ScrcpyPath;
         _argumentsText.Text = Regex.Replace(settings.MirrorArguments ?? "", @"[\r\n]+", " ").Trim();
+
+        var hasSavedPin = !string.IsNullOrWhiteSpace(settings.EncryptedUnlockPin);
+        _pinText.UseSystemPasswordChar = true;
+        _pinText.MaxLength = 16;
+        _pinText.ShortcutsEnabled = false;
+        _pinText.PlaceholderText = hasSavedPin
+            ? "PIN saved securely — enter a new one to replace"
+            : "Enter a 4–16 digit PIN";
+        _removePinCheck.Text = "Clear saved PIN";
+        _removePinCheck.Enabled = hasSavedPin;
+        _removePinCheck.AutoSize = true;
+        _removePinCheck.Checked = false;
+        _pinText.KeyPress += (_, e) =>
+        {
+            if (!char.IsControl(e.KeyChar) && !char.IsDigit(e.KeyChar))
+                e.Handled = true;
+        };
+        _pinText.TextChanged += (_, _) =>
+        {
+            if (_pinText.TextLength > 0)
+                _removePinCheck.Checked = false;
+        };
+        _toolTip.SetToolTip(_pinText,
+            "Optional numeric phone lock PIN. Characters are masked and the saved value is encrypted with Windows DPAPI for this Windows user. Leave blank to keep an existing PIN.");
+        _toolTip.SetToolTip(_removePinCheck, "Delete the saved encrypted phone unlock PIN when you save.");
+
         _startupCheck.Text = "Start ADB Buddy with Windows";
         _startupCheck.Checked = settings.StartWithWindows;
+        _disableUnlockCheck.Text = "Disable unlock";
+        _disableBrightnessCheck.Text = "Disable brightness";
+        _disableMirrorCheck.Text = "Disable mirror";
+        _disableWidgetCheck.Text = "Disable widget";
+        _disableUnlockCheck.Checked = settings.DisableUnlockButton;
+        _disableBrightnessCheck.Checked = settings.DisableBrightnessButton;
+        _disableMirrorCheck.Checked = settings.DisableMirrorButton;
+        _disableWidgetCheck.Checked = settings.DisableQuickActionsWidget;
+
+        if (AllWidgetButtonsDisabled())
+            _disableWidgetCheck.Checked = true;
+        _widgetAutoDisabledByButtons = AllWidgetButtonsDisabled() && _disableWidgetCheck.Checked;
+        _disableUnlockCheck.CheckedChanged += (_, _) => UpdateAutoWidgetDisable();
+        _disableBrightnessCheck.CheckedChanged += (_, _) => UpdateAutoWidgetDisable();
+        _disableMirrorCheck.CheckedChanged += (_, _) => UpdateAutoWidgetDisable();
+        _disableWidgetCheck.CheckedChanged += (_, _) =>
+        {
+            if (!_updatingWidgetState)
+                _widgetAutoDisabledByButtons = false;
+        };
 
         var root = new TableLayoutPanel
         {
@@ -1595,6 +1774,16 @@ internal sealed class SettingsForm : Form
                 return;
             }
 
+            if (NewUnlockPin.Length > 0
+                && (NewUnlockPin.Length is < 4 or > 16 || NewUnlockPin.Any(ch => ch is < '0' or > '9')))
+            {
+                MessageBox.Show(this, "The phone unlock PIN must contain 4 to 16 digits.",
+                    "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                DialogResult = DialogResult.None;
+                _pinText.Focus();
+                return;
+            }
+
             DialogResult = DialogResult.OK;
             Close();
         };
@@ -1610,18 +1799,43 @@ internal sealed class SettingsForm : Form
         _toolTip.SetToolTip(tabs, "Switch between general settings and the scrcpy keyboard/mouse shortcut reference.");
     }
 
+    private bool AllWidgetButtonsDisabled() =>
+        _disableUnlockCheck.Checked && _disableBrightnessCheck.Checked && _disableMirrorCheck.Checked;
+
+    private void UpdateAutoWidgetDisable()
+    {
+        if (_updatingWidgetState)
+            return;
+
+        if (AllWidgetButtonsDisabled())
+        {
+            _widgetAutoDisabledByButtons = true;
+            _updatingWidgetState = true;
+            _disableWidgetCheck.Checked = true;
+            _updatingWidgetState = false;
+        }
+        else if (_widgetAutoDisabledByButtons)
+        {
+            _widgetAutoDisabledByButtons = false;
+            _updatingWidgetState = true;
+            _disableWidgetCheck.Checked = false;
+            _updatingWidgetState = false;
+        }
+    }
+
     private void BuildGeneralPage(TabPage page, AppSettings settings, Action openLog)
     {
         var layout = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 4,
+            RowCount = 5,
             Padding = new Padding(4)
         };
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 248));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 258));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 112));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 74));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
 
         var connection = new GroupBox
@@ -1635,23 +1849,40 @@ internal sealed class SettingsForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 3,
-            RowCount = 4,
+            RowCount = 5,
             Padding = new Padding(4, 6, 4, 2)
         };
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 178));
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 116));
-        for (var i = 0; i < 4; i++)
-            fields.RowStyles.Add(new RowStyle(SizeType.Absolute, 43));
+        for (var i = 0; i < 5; i++)
+            fields.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
 
         AddField(fields, 0, "Phone IPv4 address", _ipText,
             "Optional. The phone's local IPv4 address. Used to prefer the matching existing ADB connection and to filter wireless debugging discovery.");
         AddField(fields, 1, "Device serial", _serialText,
             "Optional. Exact serial from 'adb devices -l'. Use this when more than one Android device is connected.");
-        AddPathField(fields, 2, "adb.exe location", _adbText, "Browse…", BrowseAdb,
+        AddPathField(fields, 2, "adb.exe location", _adbText, "Browse exe…", BrowseAdb,
             "Optional. Full path to adb.exe. Leave blank to use adb.exe from your Windows PATH.");
-        AddPathField(fields, 3, "scrcpy folder or file", _scrcpyText, "Browse folder…", BrowseScrcpyFolder,
+        AddPathField(fields, 3, "scrcpy folder or file", _scrcpyText, "Folder…", BrowseScrcpyFolder,
             "Optional. Select the folder containing scrcpy.exe, or enter a full path to scrcpy.exe / scrcpy-noconsole.vbs. Leave blank to search PATH.");
+
+        var pinLabel = new Label
+        {
+            Text = "Phone unlock PIN",
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            ForeColor = Color.FromArgb(53, 67, 84)
+        };
+        _pinText.Dock = DockStyle.Fill;
+        _pinText.Margin = new Padding(3, 7, 8, 7);
+        _removePinCheck.Dock = DockStyle.Fill;
+        _removePinCheck.Margin = new Padding(0, 2, 0, 0);
+        fields.Controls.Add(pinLabel, 0, 4);
+        fields.Controls.Add(_pinText, 1, 4);
+        fields.Controls.Add(_removePinCheck, 2, 4);
+        _toolTip.SetToolTip(pinLabel, "Stores a numeric PIN for the Unlock quick-action button. The PIN is never displayed as plain text.");
+        _toolTip.SetToolTip(_pinText, "Type the phone PIN without it being shown. Leave blank to preserve the currently saved PIN.");
         connection.Controls.Add(fields);
 
         var mirror = new GroupBox
@@ -1680,6 +1911,28 @@ internal sealed class SettingsForm : Form
             TextAlign = ContentAlignment.MiddleLeft
         };
 
+        var widget = new GroupBox
+        {
+            Text = "Left-click quick-actions widget",
+            Dock = DockStyle.Fill,
+            Padding = new Padding(10, 8, 10, 6),
+            ForeColor = Color.FromArgb(43, 57, 75)
+        };
+        var widgetOptions = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = true,
+            Padding = new Padding(2, 5, 0, 0)
+        };
+        foreach (var check in new[] { _disableUnlockCheck, _disableBrightnessCheck, _disableMirrorCheck, _disableWidgetCheck })
+        {
+            check.AutoSize = true;
+            check.Margin = new Padding(2, 3, 18, 4);
+            widgetOptions.Controls.Add(check);
+        }
+        widget.Controls.Add(widgetOptions);
+
         var options = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
@@ -1692,15 +1945,22 @@ internal sealed class SettingsForm : Form
         _toolTip.SetToolTip(_startupCheck,
             "When enabled, Windows starts ADB Buddy automatically after you sign in. This does not start scrcpy unless your normal auto-connect / mirroring actions do so.");
         options.Controls.Add(_startupCheck);
+
         var logButton = new Button { Text = "Open log", Width = 104, Height = 29, Margin = new Padding(0, 0, 0, 0) };
         logButton.Click += (_, _) => openLog();
         _toolTip.SetToolTip(logButton, "Open the diagnostic log in Notepad. Useful when ADB or scrcpy fails to start.");
         options.Controls.Add(logButton);
 
+        _toolTip.SetToolTip(_disableUnlockCheck, "Hides only the Unlock button from the left-click widget. It does not remove the PIN.");
+        _toolTip.SetToolTip(_disableBrightnessCheck, "Hides only the Brightness button from the left-click widget. The right-click menu item remains available.");
+        _toolTip.SetToolTip(_disableMirrorCheck, "Hides only the Mirror button from the left-click widget. The right-click menu item remains available.");
+        _toolTip.SetToolTip(_disableWidgetCheck, "Hides the entire left-click quick-actions widget. If all three buttons are disabled, this is checked automatically.");
+
         layout.Controls.Add(connection, 0, 0);
         layout.Controls.Add(mirror, 0, 1);
         layout.Controls.Add(mirrorHelp, 0, 2);
-        layout.Controls.Add(options, 0, 3);
+        layout.Controls.Add(widget, 0, 3);
+        layout.Controls.Add(options, 0, 4);
         page.Controls.Add(layout);
     }
 
@@ -1713,10 +1973,12 @@ internal sealed class SettingsForm : Form
             RowCount = 4,
             Padding = new Padding(4)
         };
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 74));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+        // The introduction only needs one compact line. Its reclaimed height
+        // belongs to the two independently scrollable shortcut lists.
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
 
         var intro = new Label
         {
@@ -1780,9 +2042,8 @@ internal sealed class SettingsForm : Form
 
         var important = CreateShortcutSection("MOST IMPORTANT", new[]
         {
-            ("Home", "MOD + H  |  Middle-click"),
-            ("Back", "MOD + B  |  MOD + Backspace  |  Right-click"),
-            ("Recent apps", "MOD + S  |  4th mouse button"),
+            ("Power button", "MOD + P"),
+            ("Volume up / down", "MOD + Up / Down"),
             ("Turn display off (keep mirroring)", "MOD + O"),
             ("Turn display on", "MOD + Shift + O"),
             ("Reset video capture / encoding", "MOD + Shift + R"),
@@ -1795,6 +2056,9 @@ internal sealed class SettingsForm : Form
         });
         var others = CreateShortcutSection("OTHERS", new[]
         {
+            ("Home", "MOD + H  |  Middle-click"),
+            ("Back", "MOD + B  |  MOD + Backspace  |  Right-click"),
+            ("Recent apps", "MOD + S  |  4th mouse button"),
             ("Quit scrcpy", "MOD + Q"),
             ("Rotate mirror left / right", "MOD + Left / Right"),
             ("Flip mirror horizontally / vertically", "MOD + Shift + arrows"),
@@ -1802,15 +2066,12 @@ internal sealed class SettingsForm : Form
             ("Pixel-perfect window size", "MOD + G"),
             ("Remove black borders", "MOD + W  |  Double-click black border"),
             ("Android menu", "MOD + M"),
-            ("Volume up / down", "MOD + Up / Down"),
-            ("Power button", "MOD + P"),
             ("Notification panel", "MOD + N  |  5th mouse button"),
             ("Quick Settings panel", "MOD + N twice"),
             ("Collapse panels", "MOD + Shift + N"),
             ("Copy / cut / paste", "MOD + C / X / V"),
             ("Inject PC clipboard text", "MOD + Shift + V"),
             ("Keyboard settings (HID only)", "MOD + K"),
-            ("FPS counter", "MOD + I"),
             ("Install APK by drag and drop", "Drop an .apk file onto the scrcpy window"),
             ("Push file by drag and drop", "Drop a non-APK file onto the scrcpy window")
         });
@@ -1883,7 +2144,8 @@ internal sealed class SettingsForm : Form
             Text = labelText,
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleLeft,
-            ForeColor = Color.FromArgb(53, 67, 84)
+            ForeColor = Color.FromArgb(53, 67, 84),
+            Margin = new Padding(3, 0, 8, 0)
         };
         textBox.Dock = DockStyle.Fill;
         textBox.Margin = new Padding(3, 7, 8, 7);
@@ -1902,11 +2164,19 @@ internal sealed class SettingsForm : Form
             Text = labelText,
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleLeft,
-            ForeColor = Color.FromArgb(53, 67, 84)
+            ForeColor = Color.FromArgb(53, 67, 84),
+            Margin = new Padding(3, 0, 8, 0)
         };
         textBox.Dock = DockStyle.Fill;
         textBox.Margin = new Padding(3, 7, 8, 7);
-        var button = new Button { Text = buttonText, Dock = DockStyle.Fill, Margin = new Padding(0, 5, 0, 5) };
+        var button = new Button
+        {
+            Text = buttonText,
+            Dock = DockStyle.Fill,
+            AutoSize = false,
+            Margin = new Padding(0, 7, 0, 7),
+            UseVisualStyleBackColor = true
+        };
         button.Click += (_, _) => browse();
         layout.Controls.Add(label, 0, row);
         layout.Controls.Add(textBox, 1, row);
@@ -1955,6 +2225,116 @@ internal sealed class SettingsForm : Form
     }
 }
 
+internal static class PinProtector
+{
+    private const uint CryptProtectUiForbidden = 0x1;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DataBlob
+    {
+        public int Length;
+        public IntPtr Data;
+    }
+
+    [DllImport("crypt32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CryptProtectData(
+        ref DataBlob input, string description, IntPtr optionalEntropy,
+        IntPtr reserved, IntPtr prompt, uint flags, out DataBlob output);
+
+    [DllImport("crypt32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CryptUnprotectData(
+        ref DataBlob input, IntPtr description, IntPtr optionalEntropy,
+        IntPtr reserved, IntPtr prompt, uint flags, out DataBlob output);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr memory);
+
+    public static string Protect(string pin)
+    {
+        var clearBytes = Encoding.UTF8.GetBytes(pin);
+        var input = Allocate(clearBytes);
+        DataBlob output = default;
+        byte[]? protectedBytes = null;
+        try
+        {
+            if (!CryptProtectData(ref input, "ADB Buddy phone unlock PIN", IntPtr.Zero,
+                    IntPtr.Zero, IntPtr.Zero, CryptProtectUiForbidden, out output))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),
+                    "Windows could not securely protect the phone unlock PIN.");
+
+            protectedBytes = new byte[output.Length];
+            Marshal.Copy(output.Data, protectedBytes, 0, output.Length);
+            return Convert.ToBase64String(protectedBytes);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(clearBytes);
+            FreeInput(ref input);
+            if (protectedBytes is not null)
+                CryptographicOperations.ZeroMemory(protectedBytes);
+            if (output.Data != IntPtr.Zero)
+                LocalFree(output.Data);
+        }
+    }
+
+    public static char[] Unprotect(string encryptedPin)
+    {
+        byte[] protectedBytes;
+        try
+        {
+            protectedBytes = Convert.FromBase64String(encryptedPin);
+        }
+        catch (FormatException ex)
+        {
+            throw new InvalidOperationException("The saved PIN data is damaged. Enter it again in Settings.", ex);
+        }
+
+        var input = Allocate(protectedBytes);
+        DataBlob output = default;
+        byte[]? clearBytes = null;
+        try
+        {
+            if (!CryptUnprotectData(ref input, IntPtr.Zero, IntPtr.Zero,
+                    IntPtr.Zero, IntPtr.Zero, CryptProtectUiForbidden, out output))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),
+                    "Windows could not decrypt the saved PIN. Enter it again in Settings.");
+
+            clearBytes = new byte[output.Length];
+            Marshal.Copy(output.Data, clearBytes, 0, output.Length);
+            return Encoding.UTF8.GetChars(clearBytes);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(protectedBytes);
+            if (clearBytes is not null)
+                CryptographicOperations.ZeroMemory(clearBytes);
+            FreeInput(ref input);
+            if (output.Data != IntPtr.Zero)
+                LocalFree(output.Data);
+        }
+    }
+
+    private static DataBlob Allocate(byte[] bytes)
+    {
+        var memory = Marshal.AllocHGlobal(bytes.Length);
+        Marshal.Copy(bytes, 0, memory, bytes.Length);
+        return new DataBlob { Length = bytes.Length, Data = memory };
+    }
+
+    private static void FreeInput(ref DataBlob blob)
+    {
+        if (blob.Data == IntPtr.Zero)
+            return;
+
+        var zeroBytes = new byte[blob.Length];
+        Marshal.Copy(zeroBytes, 0, blob.Data, zeroBytes.Length);
+        Marshal.FreeHGlobal(blob.Data);
+        blob = default;
+    }
+}
+
 internal static class ShellIconLoader
 {
     [DllImport("shell32.dll", EntryPoint = "ExtractIconExW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
@@ -1974,29 +2354,46 @@ internal static class ShellIconLoader
 
         foreach (var candidate in candidates)
         {
-            if (!File.Exists(candidate))
-                continue;
+            var icon = Extract(candidate, resourceId);
+            if (icon is not null)
+                return icon;
+        }
 
-            IntPtr[] large = { IntPtr.Zero };
-            IntPtr[] small = { IntPtr.Zero };
-            try
-            {
-                var count = ExtractIconEx(candidate, -Math.Abs(resourceId), large, small, 1);
-                var handle = large[0] != IntPtr.Zero ? large[0] : small[0];
-                if (count > 0 && handle != IntPtr.Zero)
-                    return (Icon)Icon.FromHandle(handle).Clone();
-            }
-            catch
-            {
-                // Try the other shell resource container.
-            }
-            finally
-            {
-                if (large[0] != IntPtr.Zero)
-                    DestroyIcon(large[0]);
-                if (small[0] != IntPtr.Zero)
-                    DestroyIcon(small[0]);
-            }
+        return null;
+    }
+
+    public static Icon? LoadFromLibrary(string libraryFileName, int resourceId)
+    {
+        if (!string.Equals(Path.GetFileName(libraryFileName), libraryFileName, StringComparison.Ordinal))
+            throw new ArgumentException("Only a Windows system-library file name is allowed.", nameof(libraryFileName));
+
+        return Extract(Path.Combine(Environment.SystemDirectory, libraryFileName), resourceId);
+    }
+
+    private static Icon? Extract(string filePath, int resourceId)
+    {
+        if (!File.Exists(filePath))
+            return null;
+
+        IntPtr[] large = { IntPtr.Zero };
+        IntPtr[] small = { IntPtr.Zero };
+        try
+        {
+            var count = ExtractIconEx(filePath, -Math.Abs(resourceId), large, small, 1);
+            var handle = large[0] != IntPtr.Zero ? large[0] : small[0];
+            if (count > 0 && handle != IntPtr.Zero)
+                return (Icon)Icon.FromHandle(handle).Clone();
+        }
+        catch
+        {
+            // Missing or unavailable shell resource; caller uses its fallback icon.
+        }
+        finally
+        {
+            if (large[0] != IntPtr.Zero)
+                DestroyIcon(large[0]);
+            if (small[0] != IntPtr.Zero)
+                DestroyIcon(small[0]);
         }
 
         return null;
