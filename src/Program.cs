@@ -474,7 +474,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
                       ?? throw new InvalidOperationException("adb.exe was not found.");
 
             // Wake the display first, then swipe using the device's active display size.
-            await RunAdbForDeviceAsync(adb, _currentSerial, new[] { "shell", "input", "keyevent", "224" });
+            var wakeResult = await RunAdbForDeviceAsync(adb, _currentSerial,
+                new[] { "shell", "input", "keyevent", "224" });
+            EnsureAdbOperationSucceeded(wakeResult, "Could not wake the phone display");
             await Task.Delay(250);
 
             var sizeResult = await RunAdbForDeviceAsync(adb, _currentSerial, new[] { "shell", "wm", "size" });
@@ -483,9 +485,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
             var startY = Math.Max(1, (int)Math.Round(height * 0.9375));
             var endY = Math.Max(1, (int)Math.Round(height * 0.3125));
 
-            await RunAdbForDeviceAsync(adb, _currentSerial,
+            var swipeResult = await RunAdbForDeviceAsync(adb, _currentSerial,
                 new[] { "shell", "input", "swipe", centerX.ToString(), startY.ToString(),
                     centerX.ToString(), endY.ToString(), "50" });
+            EnsureAdbOperationSucceeded(swipeResult, "Could not swipe to the phone PIN screen");
 
             // Let the lock-screen animation and PIN keypad settle before injecting digits.
             await Task.Delay(500);
@@ -497,7 +500,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 keyEvents.Add((7 + (digit - '0')).ToString());
             keyEvents.Add("66"); // Enter/confirm on lock screens that require it.
 
-            await RunAdbForDeviceAsync(adb, _currentSerial, keyEvents);
+            var keyResult = await RunAdbForDeviceAsync(adb, _currentSerial, keyEvents);
+            EnsureAdbOperationSucceeded(keyResult, "Could not inject the phone PIN key events");
             SetStatus("Phone unlock sequence sent");
             Log($"Phone unlock key sequence sent to {_currentSerial}.");
         }
@@ -512,6 +516,12 @@ internal sealed class TrayApplicationContext : ApplicationContext
             if (pin is not null)
                 Array.Clear(pin, 0, pin.Length);
         }
+    }
+
+    private static void EnsureAdbOperationSucceeded(ProcessResult result, string operation)
+    {
+        if (result.ExitCode != 0)
+            throw new InvalidOperationException($"{operation}: {FirstUsefulLine(result.StdErr, result.StdOut)}");
     }
 
     private static (int Width, int Height) ParseDisplaySize(string output)
@@ -2381,6 +2391,10 @@ internal static class ShellIconLoader
     {
         if (!string.Equals(Path.GetFileName(libraryFileName), libraryFileName, StringComparison.Ordinal))
             throw new ArgumentException("Only a Windows system-library file name is allowed.", nameof(libraryFileName));
+
+        // Keep the existing shell32.dll.mun-first lookup used by the earlier widget icons.
+        if (string.Equals(libraryFileName, "shell32.dll", StringComparison.OrdinalIgnoreCase))
+            return Load(resourceId);
 
         return Extract(Path.Combine(Environment.SystemDirectory, libraryFileName), resourceId);
     }
