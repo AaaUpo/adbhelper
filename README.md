@@ -31,7 +31,13 @@ You do not pair using the connection port. _adb-tls-pairing._tcp is used only fo
   - Wi-Fi mirroring — launches scrcpy for the currently selected ADB device. It works over USB as well as Wi-Fi.
 - Right-click the tray icon — opens a standard Windows popup menu. It is placed to the right of and above the pointer when screen space allows, uses the system's normal outside-click dismissal, and includes connection, auto-connect, Brightness, scrcpy mirroring, clipboard sync, Settings, and Exit controls. The menu uses standard Windows text and checkmarks; no custom menu icons are applied.
 - Clipboard sync (PC ↔ phone) — enables automatic text clipboard synchronization. Windows clipboard text is sent to Android when the clipboard changes; scrcpy handles Android-to-Windows updates. The background scrcpy process has no video, audio, window, or console.
-- Settings — a modeless General / Shortcuts window. It explains each setting on hover, accepts an scrcpy folder or executable path, and keeps the tray menu available while open. The mirror-arguments box accepts one space-separated command line and wraps visually. The footer displays the app label `ver1`.
+- Settings — a modeless General / Shortcuts window. It explains each setting on hover, accepts an scrcpy folder or executable path, and keeps the tray menu available while open. The mirror-arguments box accepts one space-separated command line and wraps visually. `ver2` includes a masked phone-unlock PIN field, an Unlock widget button, and separate controls to hide widget buttons or the entire widget.
+
+### Phone unlock quick action
+
+The optional numeric PIN is protected with Windows DPAPI for the current Windows user before it is written to the ADB Buddy settings file. The PIN is never written to the log or passed to ADB as literal text: the Unlock quick action wakes the display, swipes to the PIN screen, waits for the keypad animation, then sends numeric Android key events. A wrong PIN can still be rejected by the phone's own lock-screen policy. Leave the PIN field blank to keep an existing PIN, or use the clear-PIN checkbox to remove it.
+
+The left-click widget can independently hide Unlock, Brightness, or Mirror. Disabling all three automatically disables the widget; the right-click menu actions remain available.
 
 ### Clipboard helper
 

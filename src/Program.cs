@@ -510,7 +510,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         finally
         {
             if (pin is not null)
-                Array.Clear(pin);
+                Array.Clear(pin, 0, pin.Length);
         }
     }
 
@@ -979,6 +979,24 @@ internal sealed class TrayApplicationContext : ApplicationContext
         var wasClipboardEnabled = _settings.ClipboardSyncEnabled;
         var wasStartupEnabled = _settings.StartWithWindows;
         var oldScrcpyPath = _settings.ScrcpyPath;
+        var encryptedPin = _settings.EncryptedUnlockPin;
+
+        // Protect the new PIN before mutating any live settings. If DPAPI fails,
+        // retain the previous settings and the previous encrypted PIN unchanged.
+        try
+        {
+            if (form.RemoveSavedUnlockPin && string.IsNullOrWhiteSpace(form.NewUnlockPin))
+                encryptedPin = "";
+            else if (!string.IsNullOrWhiteSpace(form.NewUnlockPin))
+                encryptedPin = PinProtector.Protect(form.NewUnlockPin);
+        }
+        catch (Exception ex)
+        {
+            Log($"Could not protect the phone unlock PIN: {ex.Message}");
+            MessageBox.Show($"Windows could not securely save the phone PIN. Your previous settings were not changed.{Environment.NewLine}{Environment.NewLine}{ex.Message}",
+                "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
 
         _settings.TargetIp = form.TargetIp;
         _settings.DeviceSerial = form.DeviceSerial;
@@ -991,12 +1009,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _settings.DisableBrightnessButton = form.DisableBrightnessButton;
         _settings.DisableMirrorButton = form.DisableMirrorButton;
         _settings.DisableQuickActionsWidget = form.DisableQuickActionsWidget;
+        _settings.EncryptedUnlockPin = encryptedPin;
 
-        if (form.RemoveSavedUnlockPin && string.IsNullOrWhiteSpace(form.NewUnlockPin))
-            _settings.EncryptedUnlockPin = "";
-        else if (!string.IsNullOrWhiteSpace(form.NewUnlockPin))
-            _settings.EncryptedUnlockPin = PinProtector.Protect(form.NewUnlockPin);
-
+        _quickActions?.Close();
         SaveSettings();
 
         if (!string.Equals(oldScrcpyPath, _settings.ScrcpyPath, StringComparison.OrdinalIgnoreCase))
