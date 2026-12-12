@@ -1791,8 +1791,20 @@ internal sealed class SettingsForm : Form
         _disableMirrorCheck.CheckedChanged += (_, _) => UpdateAutoWidgetDisable();
         _disableWidgetCheck.CheckedChanged += (_, _) =>
         {
-            if (!_updatingWidgetState)
+            if (_updatingWidgetState)
+                return;
+
+            if (AllWidgetButtonsDisabled() && !_disableWidgetCheck.Checked)
+            {
+                _widgetAutoDisabledByButtons = true;
+                _updatingWidgetState = true;
+                _disableWidgetCheck.Checked = true;
+                _updatingWidgetState = false;
+            }
+            else
+            {
                 _widgetAutoDisabledByButtons = false;
+            }
         };
 
         var root = new TableLayoutPanel
@@ -1917,7 +1929,10 @@ internal sealed class SettingsForm : Form
         try
         {
             if (!_clearSavedPinAction())
+            {
+                _clearPinButton.Text = "Clear saved PIN";
                 return;
+            }
 
             _removeSavedUnlockPin = true;
             _hasSavedPin = false;
