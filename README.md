@@ -26,18 +26,19 @@ You do not pair using the connection port. _adb-tls-pairing._tcp is used only fo
 
 ## Tray controls
 
-- Left-click the tray icon — opens two square quick actions:
+- Left-click the tray icon — opens the enabled quick actions in this order: Brightness, Wi-Fi mirroring, Unlock. The widget stays open after an action so multiple actions can be used in sequence. Clicking outside still dismisses it.
   - Brightness — repeats Android brightness-down keycode 220 twenty times, expands Quick Settings, waits two seconds, then taps at (50, 50), matching the supplied batch-file sequence.
   - Wi-Fi mirroring — launches scrcpy for the currently selected ADB device. It works over USB as well as Wi-Fi.
-- Right-click the tray icon — opens a standard Windows popup menu. It is placed to the right of and above the pointer when screen space allows, uses the system's normal outside-click dismissal, and includes connection, auto-connect, Brightness, scrcpy mirroring, clipboard sync, Settings, and Exit controls. The menu uses standard Windows text and checkmarks; no custom menu icons are applied.
+  - Unlock — wakes the phone, swipes upward to the lock-screen PIN keypad, waits one second after the swipe, then injects the saved numeric PIN as Android key events.
+- Right-click the tray icon — opens a standard Windows popup menu. It is placed to the right of and above the pointer when screen space allows, uses the system's normal outside-click dismissal, and includes connection, auto-connect, scrcpy mirroring, Brightness, Unlock phone, clipboard sync, Settings, and Exit controls. The menu uses standard Windows text and checkmarks; no custom menu icons are applied.
 - Clipboard sync (PC ↔ phone) — enables automatic text clipboard synchronization. Windows clipboard text is sent to Android when the clipboard changes; scrcpy handles Android-to-Windows updates. The background scrcpy process has no video, audio, window, or console.
-- Settings — a modeless General / Shortcuts window. It explains each setting on hover, accepts an scrcpy folder or executable path, and keeps the tray menu available while open. The mirror-arguments box accepts one space-separated command line and wraps visually. `ver2` includes a masked phone-unlock PIN field, an Unlock widget button, and separate controls to hide widget buttons or the entire widget.
+- Settings — a modeless General / Shortcuts window. It explains each setting on hover, accepts an scrcpy folder or executable path, and keeps the tray menu available while open. The mirror-arguments box accepts one space-separated command line and wraps visually. `ver3` adds a masked phone-unlock PIN field, a double-click confirmation button for clearing the saved PIN, separate controls to hide the widget buttons or the entire widget, and the same mirroring icon on the Settings window and executable.
 
 ### Phone unlock quick action
 
-The optional numeric PIN is protected with Windows DPAPI for the current Windows user before it is written to the ADB Buddy settings file. The PIN is never written to the log or passed to ADB as literal text: the Unlock quick action wakes the display, swipes to the PIN screen, waits for the keypad animation, then sends numeric Android key events. A wrong PIN can still be rejected by the phone's own lock-screen policy. Leave the PIN field blank to keep an existing PIN, or use the clear-PIN checkbox to remove it.
+The optional numeric PIN is protected with Windows DPAPI for the current Windows user before it is written to the ADB Buddy settings file. The PIN field is masked. The Unlock action reads the phone's current active display dimensions on every click, reads them before waking the display, then wakes and swipes up immediately. It waits one second after the swipe before sending numeric Android key events; the PIN itself is never written to logs or inserted as plain text in an ADB command. Click Clear saved PIN once and then click Are you sure? within three seconds to remove the encrypted PIN immediately. A wrong PIN can still be rejected by the phone's own lock-screen policy.
 
-The left-click widget can independently hide Unlock, Brightness, or Mirror. Disabling all three automatically disables the widget; the right-click menu actions remain available.
+The left-click widget can independently hide Brightness, Mirror, or Unlock. Disabling all three automatically disables the widget; the right-click menu actions remain available. Widget buttons can be used repeatedly without closing the widget.
 
 ### Clipboard helper
 
@@ -55,7 +56,7 @@ Edit them in Settings. The arguments box wraps visually but is parsed as one com
 
 ## Build a standalone executable
 
-Use the repository's Actions tab and run Build self-contained Windows app. The workflow builds the Android clipboard helper first, embeds it in the Windows app, and publishes AdbBuddy.exe as the AdbBuddy-win-x64 artifact. The PC where you run the finished executable does not need the .NET or Android SDK.
+Use the repository's Actions tab and run Build self-contained Windows app. The workflow builds the Android clipboard helper first, extracts shell32.dll,-310 (the same resource used for the Mirror widget button) from the Windows runner, embeds it as the executable application icon, then embeds the helper and publishes AdbBuddy.exe as the AdbBuddy-win-x64 artifact. The PC where you run the finished executable does not need the .NET or Android SDK.
 
 A local Windows build needs .NET 8. To include PC-to-phone clipboard writing, build the debug helper APK under android/app and place it at src/Resources/AdbBuddyClipboard.apk before running publish.bat.
 
