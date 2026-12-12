@@ -49,13 +49,12 @@ jobs:
       - name: Name embedded helper resource
         run: Rename-Item src/Resources/app-debug.apk AdbBuddyClipboard.apk
         shell: pwsh
-      - name: Extract mirroring icon for the executable
-        run: .github/scripts/ExtractAppIcon.ps1
-        shell: pwsh
       - name: Set up .NET 8 SDK
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
+      - name: Extract mirroring icon for the executable
+        run: dotnet run --project .github/tools/IconExtractor/IconExtractor.csproj -c Release -- src/Resources/AdbBuddy.ico
       - name: Publish self-contained single-file app
         run: dotnet publish src/AdbBuddy.csproj -c Release -r win-x64 --self-contained true /p:PublishSingleFile=true /p:IncludeNativeLibrariesForSelfExtract=true -o publish
       - name: Upload executable
