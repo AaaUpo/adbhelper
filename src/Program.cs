@@ -494,7 +494,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             EnsureAdbOperationSucceeded(swipeResult, "Could not swipe to the phone PIN screen");
 
             // Let the lock-screen animation and PIN keypad settle before injecting digits.
-            await Task.Delay(1000);
+            await Task.Delay(1500);
 
             // Android keycodes 7..16 map to digits 0..9. PIN contents never enter logs
             // or command text as a literal string.
@@ -875,17 +875,15 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
         _quickActions = new QuickActionsForm(actions);
         var cursor = Cursor.Position;
-        var screen = Screen.FromPoint(cursor).WorkingArea;
+        var screen = Screen.FromPoint(cursor);
+        var workArea = screen.WorkingArea;
 
-        // Keep the previous vertical behavior: above the pointer, or below it
-        // when there is not enough room. Only the horizontal position is centered.
+        // Keep the existing horizontal centering. Only the vertical coordinate
+        // is anchored to the taskbar/work-area edge on this monitor.
         var x = cursor.X - (_quickActions.Width / 2);
-        var y = cursor.Y - _quickActions.Height - 10;
-        if (y < screen.Top)
-            y = cursor.Y + 10;
+        var y = TaskbarPositioning.GetWidgetTop(screen, _quickActions.Height);
 
-        x = Math.Clamp(x, screen.Left, Math.Max(screen.Left, screen.Right - _quickActions.Width));
-        y = Math.Clamp(y, screen.Top, Math.Max(screen.Top, screen.Bottom - _quickActions.Height));
+        x = Math.Clamp(x, workArea.Left, Math.Max(workArea.Left, workArea.Right - _quickActions.Width));
 
         _quickActions.FormClosed += (_, _) => _quickActions = null;
         _quickActions.Location = new Point(x, y);
@@ -917,10 +915,16 @@ internal sealed class TrayApplicationContext : ApplicationContext
             menu.AddItem(NativePopupMenu.Exit, "Exit");
 
             var cursor = Cursor.Position;
+            var screen = Screen.FromPoint(cursor);
+            var menuHeightEstimate = SystemInformation.MenuHeight * 12;
+            var menuBottomY = TaskbarPositioning.GetMenuBottomY(screen, menuHeightEstimate);
+
+            // Preserve the existing X coordinate exactly; only move the menu's Y
+            // anchor to the fixed position immediately above/below this taskbar.
             var selectedCommand = menu.TrackAt(
                 _trayMenuOwner.Handle,
                 cursor.X + 6,
-                cursor.Y - 6);
+                menuBottomY);
 
             switch (selectedCommand)
             {
@@ -1559,8 +1563,20 @@ internal sealed class ClipboardWatcher : NativeWindow, IDisposable
 
 internal sealed class QuickActionsForm : Form
 {
+    private const int ScrcpyLaunchGraceMilliseconds = 500;
+
     private readonly List<Image> _buttonImages = new();
+    private readonly System.Windows.Forms.Timer _deactivateCheckTimer =
+        new() { Interval = ScrcpyLaunchGraceMilliseconds };
+    private readonly System.Windows.Forms.Timer _scrcpyForegroundMonitor =
+        new() { Interval = 200 };
     private int _actionsInProgress;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
 
     public QuickActionsForm(IReadOnlyList<QuickActionDefinition> actions)
     {
@@ -1592,24 +1608,93 @@ internal sealed class QuickActionsForm : Form
 
         Controls.Add(panel);
 
-        Deactivate += (_, _) =>
+        _deactivateCheckTimer.Tick += (_, _) =>
         {
-            if (IsDisposed || !IsHandleCreated || _actionsInProgress > 0)
+            _deactivateCheckTimer.Stop();
+            if (IsDisposed)
                 return;
 
-            try
+            // Do not dismiss while a widget action is still running.
+            if (_actionsInProgress > 0)
             {
-                BeginInvoke(new Action(() =>
-                {
-                    if (!IsDisposed && !ContainsFocus && _actionsInProgress == 0)
-                        Close();
-                }));
+                _deactivateCheckTimer.Start();
+                return;
             }
-            catch (InvalidOperationException)
+
+            // Clicking a widget button activates the widget again; that should
+            // cancel a pending outside-click dismissal.
+            if (ContainsFocus || GetForegroundWindow() == Handle)
+                return;
+
+            // scrcpy takes foreground focus when the mirror window is created.
+            // Keep the widget visible while that process owns focus, then
+            // resume normal dismissal after focus moves to another application.
+            if (IsScrcpyForegroundProcess())
             {
-                // The form was already closing as it lost activation.
+                _scrcpyForegroundMonitor.Start();
+                return;
             }
+
+            Close();
         };
+
+        _scrcpyForegroundMonitor.Tick += (_, _) =>
+        {
+            if (IsDisposed)
+            {
+                _scrcpyForegroundMonitor.Stop();
+                return;
+            }
+
+            if (ContainsFocus || GetForegroundWindow() == Handle)
+            {
+                _scrcpyForegroundMonitor.Stop();
+                return;
+            }
+
+            if (IsScrcpyForegroundProcess())
+                return;
+
+            _scrcpyForegroundMonitor.Stop();
+            Close();
+        };
+
+        Deactivate += (_, _) =>
+        {
+            if (IsDisposed || !IsHandleCreated)
+                return;
+
+            // Debounce focus changes: launching scrcpy can briefly pass through
+            // the VBS/wscript launcher before scrcpy's own window is foreground.
+            _scrcpyForegroundMonitor.Stop();
+            _deactivateCheckTimer.Stop();
+            _deactivateCheckTimer.Start();
+        };
+    }
+
+    private static bool IsScrcpyForegroundProcess()
+    {
+        var foregroundWindow = GetForegroundWindow();
+        if (foregroundWindow == IntPtr.Zero)
+            return false;
+
+        GetWindowThreadProcessId(foregroundWindow, out var processId);
+        if (processId == 0)
+            return false;
+
+        try
+        {
+            using var process = Process.GetProcessById((int)processId);
+            var name = process.ProcessName;
+            return string.Equals(name, "scrcpy", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "wscript", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "cscript", StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            // The foreground process can exit between reading its HWND and PID.
+            return false;
+        }
     }
 
     private Button CreateActionButton(QuickActionDefinition action)
@@ -1639,6 +1724,7 @@ internal sealed class QuickActionsForm : Form
 
             button.Enabled = false;
             _actionsInProgress++;
+            _deactivateCheckTimer.Stop();
             try
             {
                 await action.Action();
@@ -1648,6 +1734,14 @@ internal sealed class QuickActionsForm : Form
                 _actionsInProgress = Math.Max(0, _actionsInProgress - 1);
                 if (!IsDisposed && !button.IsDisposed)
                     button.Enabled = true;
+
+                // If scrcpy stole focus while this action was still running,
+                // schedule the dismissal/foreground check now that it has ended.
+                if (!IsDisposed && !ContainsFocus && _actionsInProgress == 0)
+                {
+                    _deactivateCheckTimer.Stop();
+                    _deactivateCheckTimer.Start();
+                }
             }
         };
         return button;
@@ -1657,6 +1751,11 @@ internal sealed class QuickActionsForm : Form
     {
         if (disposing)
         {
+            _deactivateCheckTimer.Stop();
+            _deactivateCheckTimer.Dispose();
+            _scrcpyForegroundMonitor.Stop();
+            _scrcpyForegroundMonitor.Dispose();
+
             foreach (var image in _buttonImages)
                 image.Dispose();
             _buttonImages.Clear();
@@ -1665,9 +1764,175 @@ internal sealed class QuickActionsForm : Form
     }
 }
 
+internal static class TaskbarPositioning
+{
+    private const uint AbmGetAutoHideBarEx = 0x0000000B;
+    private const int AutoHideTaskbarThickness = 48;
+    private const int DefaultGap = 8;
+
+    private enum TaskbarEdge
+    {
+        None,
+        Left,
+        Top,
+        Right,
+        Bottom,
+        AutoHideLeft,
+        AutoHideTop,
+        AutoHideRight,
+        AutoHideBottom
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+
+        public NativeRect(Rectangle rect)
+        {
+            Left = rect.Left;
+            Top = rect.Top;
+            Right = rect.Right;
+            Bottom = rect.Bottom;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AppBarData
+    {
+        public int Size;
+        public IntPtr Window;
+        public uint CallbackMessage;
+        public uint Edge;
+        public NativeRect MonitorRect;
+        public IntPtr Parameter;
+    }
+
+    [DllImport("shell32.dll", SetLastError = true)]
+    private static extern IntPtr SHAppBarMessage(uint message, ref AppBarData data);
+
+    public static int GetWidgetTop(Screen screen, int widgetHeight)
+    {
+        var bounds = screen.Bounds;
+        var work = screen.WorkingArea;
+        var edge = GetTaskbarEdge(bounds, work);
+
+        int top;
+        switch (edge)
+        {
+            case TaskbarEdge.Bottom:
+                top = work.Bottom - widgetHeight - DefaultGap;
+                break;
+            case TaskbarEdge.Top:
+                top = work.Top + DefaultGap;
+                break;
+            case TaskbarEdge.AutoHideBottom:
+                top = bounds.Bottom - AutoHideTaskbarThickness - widgetHeight - DefaultGap;
+                break;
+            case TaskbarEdge.AutoHideTop:
+                top = bounds.Top + AutoHideTaskbarThickness + DefaultGap;
+                break;
+            default:
+                // A left/right taskbar still reserves a monitor work area. Keep
+                // the popup aligned near the lower taskbar edge, away from it.
+                top = work.Bottom - widgetHeight - DefaultGap;
+                break;
+        }
+
+        return Math.Clamp(top, work.Top, Math.Max(work.Top, work.Bottom - widgetHeight));
+    }
+
+    public static int GetMenuBottomY(Screen screen, int estimatedMenuHeight)
+    {
+        var bounds = screen.Bounds;
+        var work = screen.WorkingArea;
+        var edge = GetTaskbarEdge(bounds, work);
+
+        int bottom;
+        switch (edge)
+        {
+            case TaskbarEdge.Top:
+                // TrackPopupMenuEx uses TPM_BOTTOMALIGN. Offset the bottom anchor
+                // by the estimated menu height so the menu's top sits below the bar.
+                bottom = work.Top + estimatedMenuHeight + DefaultGap;
+                break;
+            case TaskbarEdge.AutoHideTop:
+                bottom = bounds.Top + AutoHideTaskbarThickness + estimatedMenuHeight + DefaultGap;
+                break;
+            case TaskbarEdge.AutoHideBottom:
+                bottom = bounds.Bottom - AutoHideTaskbarThickness - DefaultGap;
+                break;
+            default:
+                bottom = work.Bottom - DefaultGap;
+                break;
+        }
+
+        return Math.Clamp(bottom, bounds.Top + Math.Min(estimatedMenuHeight, bounds.Height),
+            bounds.Bottom);
+    }
+
+    private static TaskbarEdge GetTaskbarEdge(Rectangle monitorBounds, Rectangle workArea)
+    {
+        // Screen.WorkingArea is monitor-specific and already excludes the normal
+        // taskbar/appbar reservation. Prefer that rather than a primary-monitor-only
+        // global taskbar rectangle.
+        if (workArea.Bottom < monitorBounds.Bottom)
+            return TaskbarEdge.Bottom;
+        if (workArea.Top > monitorBounds.Top)
+            return TaskbarEdge.Top;
+        if (workArea.Left > monitorBounds.Left)
+            return TaskbarEdge.Left;
+        if (workArea.Right < monitorBounds.Right)
+            return TaskbarEdge.Right;
+
+        return GetAutoHideTaskbarEdge(monitorBounds);
+    }
+
+    private static TaskbarEdge GetAutoHideTaskbarEdge(Rectangle monitorBounds)
+    {
+        // ABM_GETAUTOHIDEBAREX identifies the auto-hide taskbar per monitor and edge.
+        // If no auto-hide bar exists, callers fall back to the monitor work area.
+        var edges = new[]
+        {
+            TaskbarEdge.AutoHideLeft,
+            TaskbarEdge.AutoHideTop,
+            TaskbarEdge.AutoHideRight,
+            TaskbarEdge.AutoHideBottom
+        };
+
+        for (uint edge = 0; edge < edges.Length; edge++)
+        {
+            try
+            {
+                var data = new AppBarData
+                {
+                    Size = Marshal.SizeOf<AppBarData>(),
+                    Edge = edge,
+                    MonitorRect = new NativeRect(monitorBounds)
+                };
+                if (SHAppBarMessage(AbmGetAutoHideBarEx, ref data) != IntPtr.Zero)
+                    return edges[edge];
+            }
+            catch (DllNotFoundException)
+            {
+                return TaskbarEdge.None;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return TaskbarEdge.None;
+            }
+        }
+
+        return TaskbarEdge.None;
+    }
+}
+
 internal sealed class SettingsForm : Form
 {
-    private const string AppVersion = "ver3";
+    private const string AppVersion = "ver4";
 
     private readonly TextBox _ipText = new();
     private readonly TextBox _serialText = new();
