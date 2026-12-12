@@ -161,18 +161,20 @@ internal sealed class TrayApplicationContext : ApplicationContext
         return new AppSettings();
     }
 
-    private void SaveSettings()
+    private bool SaveSettings()
     {
         try
         {
             File.WriteAllText(_settingsFile,
                 JsonSerializer.Serialize(_settings, new JsonSerializerOptions { WriteIndented = true }));
+            return true;
         }
         catch (Exception ex)
         {
             Log($"Could not save settings: {ex.Message}");
             MessageBox.Show($"Could not save settings.{Environment.NewLine}{Environment.NewLine}{ex.Message}",
                 "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return false;
         }
     }
 
@@ -989,14 +991,21 @@ internal sealed class TrayApplicationContext : ApplicationContext
         form.Activate();
     }
 
-    private void ClearSavedUnlockPin()
+    private bool ClearSavedUnlockPin()
     {
         if (string.IsNullOrEmpty(_settings.EncryptedUnlockPin))
-            return;
+            return true;
 
+        var previousEncryptedPin = _settings.EncryptedUnlockPin;
         _settings.EncryptedUnlockPin = "";
-        SaveSettings();
+        if (!SaveSettings())
+        {
+            _settings.EncryptedUnlockPin = previousEncryptedPin;
+            return false;
+        }
+
         Log("Saved phone unlock PIN cleared.");
+        return true;
     }
 
     private void ApplySettings(SettingsForm form)
@@ -1679,7 +1688,7 @@ internal sealed class SettingsForm : Form
     private readonly CheckBox _startupCheck = new();
     private readonly ComboBox _shortcutModifier = new();
     private readonly ToolTip _toolTip = new();
-    private readonly Action _clearSavedPinAction;
+    private readonly Func<bool> _clearSavedPinAction;
 
     private bool _updatingWidgetState;
     private bool _widgetAutoDisabledByButtons;
@@ -1699,7 +1708,7 @@ internal sealed class SettingsForm : Form
     public bool DisableQuickActionsWidget => _disableWidgetCheck.Checked
         || (_disableUnlockCheck.Checked && _disableBrightnessCheck.Checked && _disableMirrorCheck.Checked);
 
-    public SettingsForm(AppSettings settings, Action openLog, Action clearSavedPinAction)
+    public SettingsForm(AppSettings settings, Action openLog, Func<bool> clearSavedPinAction)
     {
         _clearSavedPinAction = clearSavedPinAction;
         Text = "ADB Buddy — Settings";
@@ -1761,7 +1770,7 @@ internal sealed class SettingsForm : Form
         _toolTip.SetToolTip(_pinText,
             "Optional numeric phone lock PIN. Characters are masked and the saved value is encrypted with Windows DPAPI for this Windows user. Leave blank to keep an existing PIN.");
         _toolTip.SetToolTip(_clearPinButton,
-            "Click once, then click Are you sure? within three seconds to mark the saved PIN for deletion when you Save.");
+            "Click once, then click Are you sure? within three seconds to immediately clear the saved PIN from the settings file.");
 
         _startupCheck.Text = "Start ADB Buddy with Windows";
         _startupCheck.Checked = settings.StartWithWindows;
@@ -1907,10 +1916,12 @@ internal sealed class SettingsForm : Form
         _clearPinArmed = false;
         try
         {
-            _clearSavedPinAction();
+            if (!_clearSavedPinAction())
+                return;
+
             _removeSavedUnlockPin = true;
             _hasSavedPin = false;
-            _pinText.Clear();
+            _pinText.PlaceholderText = "No saved PIN — enter a new one to set";
             _clearPinButton.Text = "PIN cleared";
             _clearPinButton.Enabled = false;
         }
