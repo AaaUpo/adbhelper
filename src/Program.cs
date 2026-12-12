@@ -1272,7 +1272,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         catch (OperationCanceledException)
         {
             try { process.Kill(entireProcessTree: true); } catch { }
-            throw new TimeoutException($"{Path.GetFileName(executable)} {string.Join(' ', args)} timed out.");
+            throw new TimeoutException($"{Path.GetFileName(executable)} timed out.");
         }
 
         return new ProcessResult(process.ExitCode, await stdoutTask, await stderrTask);
@@ -2521,11 +2521,18 @@ internal static class ShellIconLoader
         if (!string.Equals(Path.GetFileName(libraryFileName), libraryFileName, StringComparison.Ordinal))
             throw new ArgumentException("Only a Windows system-library file name is allowed.", nameof(libraryFileName));
 
-        // Keep the existing shell32.dll.mun-first lookup used by the earlier widget icons.
+        // shell32 resources already use this Windows-version-aware MUN-first lookup.
         if (string.Equals(libraryFileName, "shell32.dll", StringComparison.OrdinalIgnoreCase))
             return Load(resourceId);
 
-        return Extract(Path.Combine(Environment.SystemDirectory, libraryFileName), resourceId);
+        // Windows also stores refreshed system icons in SystemResources/*.dll.mun.
+        // Try that resource container before the legacy DLL so imageres.dll,-82
+        // is found on Windows versions where it has moved out of the PE image.
+        var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        var munPath = Path.Combine(windows, "SystemResources",
+            Path.GetFileNameWithoutExtension(libraryFileName) + ".dll.mun");
+        var icon = Extract(munPath, resourceId);
+        return icon ?? Extract(Path.Combine(Environment.SystemDirectory, libraryFileName), resourceId);
     }
 
     private static Icon? Extract(string filePath, int resourceId)

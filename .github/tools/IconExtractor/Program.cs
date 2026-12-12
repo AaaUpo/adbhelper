@@ -43,7 +43,8 @@ internal static class Program
                 if (icon is null)
                     continue;
 
-                icon.Save(outputPath);
+                using (var output = File.Create(outputPath))
+                    icon.Save(output);
                 var info = new FileInfo(outputPath);
                 if (info.Length < 22)
                     throw new InvalidOperationException("The extracted icon file is unexpectedly small.");
