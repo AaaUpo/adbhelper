@@ -473,14 +473,15 @@ internal sealed class TrayApplicationContext : ApplicationContext
             var adb = ResolveExecutable(_settings.AdbPath, "adb.exe")
                       ?? throw new InvalidOperationException("adb.exe was not found.");
 
-            // Wake the display first, then swipe using the device's active display size.
+            // Read the active display dimensions before waking, so the wake
+            // command can be followed immediately by the upward swipe.
+            var sizeResult = await RunAdbForDeviceAsync(adb, _currentSerial, new[] { "shell", "wm", "size" });
+            EnsureAdbOperationSucceeded(sizeResult, "Could not read the phone display size");
+            var (width, height) = ParseDisplaySize(sizeResult.StdOut);
+
             var wakeResult = await RunAdbForDeviceAsync(adb, _currentSerial,
                 new[] { "shell", "input", "keyevent", "224" });
             EnsureAdbOperationSucceeded(wakeResult, "Could not wake the phone display");
-            await Task.Delay(250);
-
-            var sizeResult = await RunAdbForDeviceAsync(adb, _currentSerial, new[] { "shell", "wm", "size" });
-            var (width, height) = ParseDisplaySize(sizeResult.StdOut);
             var centerX = Math.Max(1, width / 2);
             var startY = Math.Max(1, (int)Math.Round(height * 0.9375));
             var endY = Math.Max(1, (int)Math.Round(height * 0.3125));
@@ -491,7 +492,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             EnsureAdbOperationSucceeded(swipeResult, "Could not swipe to the phone PIN screen");
 
             // Let the lock-screen animation and PIN keypad settle before injecting digits.
-            await Task.Delay(500);
+            await Task.Delay(1000);
 
             // Android keycodes 7..16 map to digits 0..9. PIN contents never enter logs
             // or command text as a literal string.
@@ -860,12 +861,12 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
 
         var actions = new List<QuickActionDefinition>();
-        if (!_settings.DisableUnlockButton)
-            actions.Add(new QuickActionDefinition("Unlock", "imageres.dll", 82, SystemIcons.Shield, UnlockPhoneAsync));
         if (!_settings.DisableBrightnessButton)
             actions.Add(new QuickActionDefinition("Brightness", "shell32.dll", 322, SystemIcons.Information, RunBrightnessAsync));
         if (!_settings.DisableMirrorButton)
             actions.Add(new QuickActionDefinition("Wi-Fi mirroring", "shell32.dll", 310, SystemIcons.Application, LaunchMirrorAsync));
+        if (!_settings.DisableUnlockButton)
+            actions.Add(new QuickActionDefinition("Unlock", "imageres.dll", 82, SystemIcons.Shield, UnlockPhoneAsync));
 
         if (actions.Count == 0)
             return;
@@ -906,6 +907,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             menu.AddSeparator();
             menu.AddItem(NativePopupMenu.StartMirror, "Start scrcpy mirror");
             menu.AddItem(NativePopupMenu.Brightness, "Brightness");
+            menu.AddItem(NativePopupMenu.UnlockPhone, "Unlock phone");
             menu.AddItem(NativePopupMenu.ClipboardSync, "Clipboard sync (PC ↔ phone)",
                 isChecked: _settings.ClipboardSyncEnabled);
             menu.AddSeparator();
@@ -933,6 +935,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
                     break;
                 case NativePopupMenu.Brightness:
                     await RunBrightnessAsync();
+                    break;
+                case NativePopupMenu.UnlockPhone:
+                    await UnlockPhoneAsync();
                     break;
                 case NativePopupMenu.StartMirror:
                     await LaunchMirrorAsync();
@@ -1372,6 +1377,7 @@ internal sealed class NativePopupMenu : IDisposable
     public const uint ClipboardSync = 1005;
     public const uint Settings = 1006;
     public const uint Exit = 1007;
+    public const uint UnlockPhone = 1008;
 
     private readonly IntPtr _handle;
     private bool _disposed;
@@ -1534,6 +1540,9 @@ internal sealed class ClipboardWatcher : NativeWindow, IDisposable
 
 internal sealed class QuickActionsForm : Form
 {
+    private readonly List<Image> _buttonImages = new();
+    private int _actionsInProgress;
+
     public QuickActionsForm(IReadOnlyList<QuickActionDefinition> actions)
     {
         FormBorderStyle = FormBorderStyle.None;
@@ -1566,14 +1575,14 @@ internal sealed class QuickActionsForm : Form
 
         Deactivate += (_, _) =>
         {
-            if (IsDisposed || !IsHandleCreated)
+            if (IsDisposed || !IsHandleCreated || _actionsInProgress > 0)
                 return;
 
             try
             {
                 BeginInvoke(new Action(() =>
                 {
-                    if (!IsDisposed && !ContainsFocus)
+                    if (!IsDisposed && !ContainsFocus && _actionsInProgress == 0)
                         Close();
                 }));
             }
@@ -1584,10 +1593,13 @@ internal sealed class QuickActionsForm : Form
         };
     }
 
-    private static Button CreateActionButton(QuickActionDefinition action)
+    private Button CreateActionButton(QuickActionDefinition action)
     {
         using var icon = ShellIconLoader.LoadFromLibrary(action.IconLibrary, action.IconResourceId);
         using var sourceBitmap = (icon ?? action.FallbackIcon).ToBitmap();
+        var image = new Bitmap(sourceBitmap, new Size(32, 32));
+        _buttonImages.Add(image);
+
         var button = new Button
         {
             Text = action.Caption,
@@ -1598,28 +1610,45 @@ internal sealed class QuickActionsForm : Form
             ImageAlign = ContentAlignment.MiddleCenter,
             TextAlign = ContentAlignment.BottomCenter,
             Font = new Font(SystemFonts.DefaultFont.FontFamily, 8.25f),
-            Image = new Bitmap(sourceBitmap, new Size(32, 32))
+            Image = image
         };
         button.FlatAppearance.BorderSize = 0;
         button.Click += async (_, _) =>
         {
+            if (!button.Enabled || IsDisposed)
+                return;
+
             button.Enabled = false;
+            _actionsInProgress++;
             try
             {
                 await action.Action();
             }
             finally
             {
-                button.FindForm()?.Close();
+                _actionsInProgress = Math.Max(0, _actionsInProgress - 1);
+                if (!IsDisposed && !button.IsDisposed)
+                    button.Enabled = true;
             }
         };
         return button;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            foreach (var image in _buttonImages)
+                image.Dispose();
+            _buttonImages.Clear();
+        }
+        base.Dispose(disposing);
     }
 }
 
 internal sealed class SettingsForm : Form
 {
-    private const string AppVersion = "ver2";
+    private const string AppVersion = "ver3";
 
     private readonly TextBox _ipText = new();
     private readonly TextBox _serialText = new();
@@ -1627,7 +1656,12 @@ internal sealed class SettingsForm : Form
     private readonly TextBox _scrcpyText = new();
     private readonly TextBox _pinText = new();
     private readonly TextBox _argumentsText = new();
-    private readonly CheckBox _removePinCheck = new();
+    private readonly Button _clearPinButton = new();
+    private readonly System.Windows.Forms.Timer _clearPinConfirmTimer = new() { Interval = 3000 };
+    private readonly Icon _windowIcon;
+    private bool _clearPinArmed;
+    private bool _removeSavedUnlockPin;
+    private bool _hasSavedPin;
     private readonly CheckBox _disableUnlockCheck = new();
     private readonly CheckBox _disableBrightnessCheck = new();
     private readonly CheckBox _disableMirrorCheck = new();
@@ -1647,7 +1681,7 @@ internal sealed class SettingsForm : Form
     public bool StartWithWindows => _startupCheck.Checked;
     public string ShortcutModifier => _shortcutModifier.SelectedValue?.ToString() ?? "";
     public string NewUnlockPin => _pinText.Text;
-    public bool RemoveSavedUnlockPin => _removePinCheck.Checked;
+    public bool RemoveSavedUnlockPin => _removeSavedUnlockPin;
     public bool DisableUnlockButton => _disableUnlockCheck.Checked;
     public bool DisableBrightnessButton => _disableBrightnessCheck.Checked;
     public bool DisableMirrorButton => _disableMirrorCheck.Checked;
@@ -1666,6 +1700,8 @@ internal sealed class SettingsForm : Form
         MinimumSize = new Size(820, 660);
         Font = new Font("Segoe UI", 9F);
         BackColor = Color.FromArgb(245, 247, 250);
+        _windowIcon = ShellIconLoader.Load(310) ?? (Icon)SystemIcons.Application.Clone();
+        Icon = _windowIcon;
 
         _ipText.Text = settings.TargetIp;
         _serialText.Text = settings.DeviceSerial;
@@ -1673,17 +1709,25 @@ internal sealed class SettingsForm : Form
         _scrcpyText.Text = settings.ScrcpyPath;
         _argumentsText.Text = Regex.Replace(settings.MirrorArguments ?? "", @"[\r\n]+", " ").Trim();
 
-        var hasSavedPin = !string.IsNullOrWhiteSpace(settings.EncryptedUnlockPin);
+        _hasSavedPin = !string.IsNullOrWhiteSpace(settings.EncryptedUnlockPin);
         _pinText.UseSystemPasswordChar = true;
         _pinText.MaxLength = 16;
         _pinText.ShortcutsEnabled = false;
-        _pinText.PlaceholderText = hasSavedPin
+        _pinText.PlaceholderText = _hasSavedPin
             ? "PIN saved securely — enter a new one to replace"
             : "Enter a 4–16 digit PIN";
-        _removePinCheck.Text = "Clear saved PIN";
-        _removePinCheck.Enabled = hasSavedPin;
-        _removePinCheck.AutoSize = true;
-        _removePinCheck.Checked = false;
+        _clearPinButton.Text = _hasSavedPin ? "Clear saved PIN" : "No saved PIN";
+        _clearPinButton.Enabled = _hasSavedPin;
+        _clearPinButton.Width = 116;
+        _clearPinButton.Height = 28;
+        _clearPinButton.Click += (_, _) => HandleClearPinButtonClick();
+        _clearPinConfirmTimer.Tick += (_, _) =>
+        {
+            _clearPinConfirmTimer.Stop();
+            _clearPinArmed = false;
+            if (!_removeSavedUnlockPin && _hasSavedPin)
+                _clearPinButton.Text = "Clear saved PIN";
+        };
         _pinText.KeyPress += (_, e) =>
         {
             if (!char.IsControl(e.KeyChar) && !char.IsDigit(e.KeyChar))
@@ -1692,11 +1736,20 @@ internal sealed class SettingsForm : Form
         _pinText.TextChanged += (_, _) =>
         {
             if (_pinText.TextLength > 0)
-                _removePinCheck.Checked = false;
+            {
+                _removeSavedUnlockPin = false;
+                if (_clearPinArmed)
+                {
+                    _clearPinConfirmTimer.Stop();
+                    _clearPinArmed = false;
+                    _clearPinButton.Text = "Clear saved PIN";
+                }
+            }
         };
         _toolTip.SetToolTip(_pinText,
             "Optional numeric phone lock PIN. Characters are masked and the saved value is encrypted with Windows DPAPI for this Windows user. Leave blank to keep an existing PIN.");
-        _toolTip.SetToolTip(_removePinCheck, "Delete the saved encrypted phone unlock PIN when you save.");
+        _toolTip.SetToolTip(_clearPinButton,
+            "Click once, then click Are you sure? within three seconds to mark the saved PIN for deletion when you Save.");
 
         _startupCheck.Text = "Start ADB Buddy with Windows";
         _startupCheck.Checked = settings.StartWithWindows;
@@ -1824,6 +1877,28 @@ internal sealed class SettingsForm : Form
         _toolTip.SetToolTip(tabs, "Switch between general settings and the scrcpy keyboard/mouse shortcut reference.");
     }
 
+    private void HandleClearPinButtonClick()
+    {
+        if (!_hasSavedPin || _removeSavedUnlockPin)
+            return;
+
+        if (!_clearPinArmed)
+        {
+            _clearPinArmed = true;
+            _clearPinButton.Text = "Are you sure?";
+            _clearPinConfirmTimer.Stop();
+            _clearPinConfirmTimer.Start();
+            return;
+        }
+
+        _clearPinConfirmTimer.Stop();
+        _clearPinArmed = false;
+        _removeSavedUnlockPin = true;
+        _pinText.Clear();
+        _clearPinButton.Text = "PIN will be cleared";
+        _clearPinButton.Enabled = false;
+    }
+
     private bool AllWidgetButtonsDisabled() =>
         _disableUnlockCheck.Checked && _disableBrightnessCheck.Checked && _disableMirrorCheck.Checked;
 
@@ -1889,7 +1964,7 @@ internal sealed class SettingsForm : Form
             "Optional. Exact serial from 'adb devices -l'. Use this when more than one Android device is connected.");
         AddPathField(fields, 2, "adb.exe location", _adbText, "Browse exe…", BrowseAdb,
             "Optional. Full path to adb.exe. Leave blank to use adb.exe from your Windows PATH.");
-        AddPathField(fields, 3, "scrcpy folder or file", _scrcpyText, "Folder…", BrowseScrcpyFolder,
+        AddPathField(fields, 3, "scrcpy folder or file", _scrcpyText, "Browse folder…", BrowseScrcpyFolder,
             "Optional. Select the folder containing scrcpy.exe, or enter a full path to scrcpy.exe / scrcpy-noconsole.vbs. Leave blank to search PATH.");
 
         var pinLabel = new Label
@@ -1901,11 +1976,11 @@ internal sealed class SettingsForm : Form
         };
         _pinText.Dock = DockStyle.Fill;
         _pinText.Margin = new Padding(3, 7, 8, 7);
-        _removePinCheck.Dock = DockStyle.Fill;
-        _removePinCheck.Margin = new Padding(0, 2, 0, 0);
+        _clearPinButton.Dock = DockStyle.Fill;
+        _clearPinButton.Margin = new Padding(0, 7, 0, 7);
         fields.Controls.Add(pinLabel, 0, 4);
         fields.Controls.Add(_pinText, 1, 4);
-        fields.Controls.Add(_removePinCheck, 2, 4);
+        fields.Controls.Add(_clearPinButton, 2, 4);
         _toolTip.SetToolTip(pinLabel, "Stores a numeric PIN for the Unlock quick-action button. The PIN is never displayed as plain text.");
         _toolTip.SetToolTip(_pinText, "Type the phone PIN without it being shown. Leave blank to preserve the currently saved PIN.");
         connection.Controls.Add(fields);
@@ -2019,7 +2094,7 @@ internal sealed class SettingsForm : Form
             Dock = DockStyle.Fill,
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false,
-            Padding = new Padding(0, 5, 0, 0)
+            Padding = new Padding(0, 1, 0, 0)
         };
         var modifierLabel = new Label
         {
@@ -2193,13 +2268,13 @@ internal sealed class SettingsForm : Form
             Margin = new Padding(3, 0, 8, 0)
         };
         textBox.Dock = DockStyle.Fill;
-        textBox.Margin = new Padding(3, 7, 8, 7);
+        textBox.Margin = new Padding(3, 6, 8, 6);
         var button = new Button
         {
             Text = buttonText,
             Dock = DockStyle.Fill,
             AutoSize = false,
-            Margin = new Padding(0, 7, 0, 7),
+            Margin = new Padding(0, 6, 0, 6),
             UseVisualStyleBackColor = true
         };
         button.Click += (_, _) => browse();
@@ -2240,7 +2315,11 @@ internal sealed class SettingsForm : Form
     protected override void Dispose(bool disposing)
     {
         if (disposing)
+        {
             _toolTip.Dispose();
+            _clearPinConfirmTimer.Dispose();
+            _windowIcon.Dispose();
+        }
         base.Dispose(disposing);
     }
 
