@@ -975,7 +975,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
-        var form = new SettingsForm(_settings, OpenLog);
+        var form = new SettingsForm(_settings, OpenLog, ClearSavedUnlockPin);
         _settingsForm = form;
         form.FormClosed += (_, _) =>
         {
@@ -987,6 +987,16 @@ internal sealed class TrayApplicationContext : ApplicationContext
         };
         form.Show();
         form.Activate();
+    }
+
+    private void ClearSavedUnlockPin()
+    {
+        if (string.IsNullOrEmpty(_settings.EncryptedUnlockPin))
+            return;
+
+        _settings.EncryptedUnlockPin = "";
+        SaveSettings();
+        Log("Saved phone unlock PIN cleared.");
     }
 
     private void ApplySettings(SettingsForm form)
@@ -1669,6 +1679,7 @@ internal sealed class SettingsForm : Form
     private readonly CheckBox _startupCheck = new();
     private readonly ComboBox _shortcutModifier = new();
     private readonly ToolTip _toolTip = new();
+    private readonly Action _clearSavedPinAction;
 
     private bool _updatingWidgetState;
     private bool _widgetAutoDisabledByButtons;
@@ -1688,8 +1699,9 @@ internal sealed class SettingsForm : Form
     public bool DisableQuickActionsWidget => _disableWidgetCheck.Checked
         || (_disableUnlockCheck.Checked && _disableBrightnessCheck.Checked && _disableMirrorCheck.Checked);
 
-    public SettingsForm(AppSettings settings, Action openLog)
+    public SettingsForm(AppSettings settings, Action openLog, Action clearSavedPinAction)
     {
+        _clearSavedPinAction = clearSavedPinAction;
         Text = "ADB Buddy — Settings";
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterScreen;
@@ -1893,10 +1905,22 @@ internal sealed class SettingsForm : Form
 
         _clearPinConfirmTimer.Stop();
         _clearPinArmed = false;
-        _removeSavedUnlockPin = true;
-        _pinText.Clear();
-        _clearPinButton.Text = "PIN will be cleared";
-        _clearPinButton.Enabled = false;
+        try
+        {
+            _clearSavedPinAction();
+            _removeSavedUnlockPin = true;
+            _hasSavedPin = false;
+            _pinText.Clear();
+            _clearPinButton.Text = "PIN cleared";
+            _clearPinButton.Enabled = false;
+        }
+        catch (Exception ex)
+        {
+            _removeSavedUnlockPin = false;
+            _clearPinButton.Text = "Clear saved PIN";
+            MessageBox.Show(this, $"Could not clear the saved PIN.{Environment.NewLine}{Environment.NewLine}{ex.Message}",
+                "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
     }
 
     private bool AllWidgetButtonsDisabled() =>
