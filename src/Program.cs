@@ -1697,13 +1697,10 @@ internal sealed class QuickActionsForm : Form
                     }));
                 }
             }
-            catch (ObjectDisposedException)
+            catch (Exception ex)
             {
-                // The window was already disposed.
-            }
-            catch (InvalidOperationException)
-            {
-                // The window can begin closing between the hook event and dispatch.
+                // Never let an exception escape a native hook callback.
+                Debug.WriteLine($"Quick-actions mouse hook callback failed: {ex.Message}");
             }
         }
 
