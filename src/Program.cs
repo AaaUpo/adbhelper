@@ -46,6 +46,7 @@ internal sealed class AppSettings
     public bool DisableBrightnessButton { get; set; }
     public bool DisableMirrorButton { get; set; }
     public bool DisableQuickActionsWidget { get; set; }
+    public int UnlockPinDelayMs { get; set; } = 1500;
 }
 
 internal sealed record DiscoveredAdbService(string Instance, string Ip, int Port)
@@ -493,15 +494,16 @@ internal sealed class TrayApplicationContext : ApplicationContext
                     centerX.ToString(), endY.ToString(), "50" });
             EnsureAdbOperationSucceeded(swipeResult, "Could not swipe to the phone PIN screen");
 
-            // Let the lock-screen animation and PIN keypad settle before injecting digits.
-            await Task.Delay(1500);
+            // Wait after the swipe for the lock-screen PIN keypad to become ready.
+            // Clamp the persisted value as a safeguard against invalid/hand-edited settings.
+            var keypadDelayMs = Math.Clamp(_settings.UnlockPinDelayMs, 500, 10000);
+            await Task.Delay(keypadDelayMs);
 
             // Android keycodes 7..16 map to digits 0..9. PIN contents never enter logs
             // or command text as a literal string.
             var keyEvents = new List<string> { "shell", "input", "keyevent" };
             foreach (var digit in pin)
                 keyEvents.Add((7 + (digit - '0')).ToString());
-            keyEvents.Add("66"); // Enter/confirm on lock screens that require it.
 
             var keyResult = await RunAdbForDeviceAsync(adb, _currentSerial, keyEvents);
             EnsureAdbOperationSucceeded(keyResult, "Could not inject the phone PIN key events");
@@ -1047,6 +1049,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _settings.DisableBrightnessButton = form.DisableBrightnessButton;
         _settings.DisableMirrorButton = form.DisableMirrorButton;
         _settings.DisableQuickActionsWidget = form.DisableQuickActionsWidget;
+        _settings.UnlockPinDelayMs = form.UnlockPinDelayMs;
         _settings.EncryptedUnlockPin = encryptedPin;
 
         _quickActions?.Close();
@@ -1561,25 +1564,61 @@ internal sealed class ClipboardWatcher : NativeWindow, IDisposable
     }
 }
 
+internal sealed class QuickActionButton : Button
+{
+    // Do not show the dotted keyboard focus rectangle when the widget loses focus.
+    protected override bool ShowFocusCues => false;
+}
+
 internal sealed class QuickActionsForm : Form
 {
-    private const int ScrcpyLaunchGraceMilliseconds = 500;
+    private const int WhMouseLl = 14;
+    private const int WmLButtonDown = 0x0201;
+    private const int WmRButtonDown = 0x0204;
+    private const int WmMButtonDown = 0x0207;
+    private const int WmXButtonDown = 0x020B;
 
     private readonly List<Image> _buttonImages = new();
-    private readonly System.Windows.Forms.Timer _deactivateCheckTimer =
-        new() { Interval = ScrcpyLaunchGraceMilliseconds };
-    private readonly System.Windows.Forms.Timer _scrcpyForegroundMonitor =
-        new() { Interval = 200 };
+    private readonly LowLevelMouseProc _mouseHookCallback;
+    private IntPtr _mouseHook;
+    private int _outsideDismissPending;
     private int _actionsInProgress;
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern IntPtr GetForegroundWindow();
+    private delegate IntPtr LowLevelMouseProc(int code, IntPtr message, IntPtr data);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MouseHookData
+    {
+        public NativePoint Point;
+        public uint MouseData;
+        public uint Flags;
+        public uint Time;
+        public IntPtr ExtraInfo;
+    }
 
     [DllImport("user32.dll", SetLastError = true)]
-    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+    private static extern IntPtr SetWindowsHookEx(
+        int hookType, LowLevelMouseProc callback, IntPtr module, uint threadId);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UnhookWindowsHookEx(IntPtr hook);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr CallNextHookEx(
+        IntPtr hook, int code, IntPtr message, IntPtr data);
 
     public QuickActionsForm(IReadOnlyList<QuickActionDefinition> actions)
     {
+        _mouseHookCallback = GlobalMouseHookCallback;
+
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         ShowIcon = false;
@@ -1589,6 +1628,7 @@ internal sealed class QuickActionsForm : Form
         BackColor = SystemColors.Control;
         Padding = new Padding(6);
         ClientSize = new Size(12 + actions.Count * 96, 108);
+        KeyPreview = true;
 
         var panel = new TableLayoutPanel
         {
@@ -1608,103 +1648,80 @@ internal sealed class QuickActionsForm : Form
 
         Controls.Add(panel);
 
-        _deactivateCheckTimer.Tick += (_, _) =>
+        KeyDown += (_, e) =>
         {
-            _deactivateCheckTimer.Stop();
-            if (IsDisposed)
-                return;
-
-            // Do not dismiss while a widget action is still running.
-            if (_actionsInProgress > 0)
+            if (e.KeyCode == Keys.Escape)
             {
-                _deactivateCheckTimer.Start();
-                return;
+                e.Handled = true;
+                Close();
             }
-
-            // Clicking a widget button activates the widget again; that should
-            // cancel a pending outside-click dismissal.
-            if (ContainsFocus || GetForegroundWindow() == Handle)
-                return;
-
-            // scrcpy takes foreground focus when the mirror window is created.
-            // Keep the widget visible while that process owns focus, then
-            // resume normal dismissal after focus moves to another application.
-            if (IsScrcpyForegroundProcess())
-            {
-                _scrcpyForegroundMonitor.Start();
-                return;
-            }
-
-            Close();
-        };
-
-        _scrcpyForegroundMonitor.Tick += (_, _) =>
-        {
-            if (IsDisposed)
-            {
-                _scrcpyForegroundMonitor.Stop();
-                return;
-            }
-
-            if (ContainsFocus || GetForegroundWindow() == Handle)
-            {
-                _scrcpyForegroundMonitor.Stop();
-                return;
-            }
-
-            if (IsScrcpyForegroundProcess())
-                return;
-
-            _scrcpyForegroundMonitor.Stop();
-            Close();
-        };
-
-        Deactivate += (_, _) =>
-        {
-            if (IsDisposed || !IsHandleCreated)
-                return;
-
-            // Debounce focus changes: launching scrcpy can briefly pass through
-            // the VBS/wscript launcher before scrcpy's own window is foreground.
-            _scrcpyForegroundMonitor.Stop();
-            _deactivateCheckTimer.Stop();
-            _deactivateCheckTimer.Start();
         };
     }
 
-    private static bool IsScrcpyForegroundProcess()
+    protected override void OnShown(EventArgs e)
     {
-        var foregroundWindow = GetForegroundWindow();
-        if (foregroundWindow == IntPtr.Zero)
-            return false;
+        base.OnShown(e);
 
-        GetWindowThreadProcessId(foregroundWindow, out var processId);
-        if (processId == 0)
-            return false;
-
-        try
+        // A low-level mouse hook observes clicks in other processes too. Unlike
+        // Form.Deactivate, it can distinguish a user clicking outside from the
+        // focus change that occurs when scrcpy is launched from this widget.
+        _mouseHook = SetWindowsHookEx(WhMouseLl, _mouseHookCallback, IntPtr.Zero, 0);
+        if (_mouseHook == IntPtr.Zero)
         {
-            using var process = Process.GetProcessById((int)processId);
-            var name = process.ProcessName;
-            return string.Equals(name, "scrcpy", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(name, "wscript", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(name, "cscript", StringComparison.OrdinalIgnoreCase);
-        }
-        catch
-        {
-            // The foreground process can exit between reading its HWND and PID.
-            return false;
+            var error = Marshal.GetLastWin32Error();
+            Debug.WriteLine($"Could not install quick-actions outside-click hook (Win32 error {error}).");
         }
     }
 
-    private Button CreateActionButton(QuickActionDefinition action)
+    private IntPtr GlobalMouseHookCallback(int code, IntPtr message, IntPtr data)
+    {
+        if (code >= 0
+            && IsMouseButtonDown(message.ToInt32())
+            && Volatile.Read(ref _outsideDismissPending) == 0
+            && !IsDisposed
+            && IsHandleCreated)
+        {
+            try
+            {
+                var mouse = Marshal.PtrToStructure<MouseHookData>(data);
+                var clickPoint = new Point(mouse.Point.X, mouse.Point.Y);
+
+                // Widget-button clicks are inside the form and do not dismiss it.
+                // Clicking scrcpy or any other window is outside and closes promptly.
+                if (!Bounds.Contains(clickPoint)
+                    && Interlocked.Exchange(ref _outsideDismissPending, 1) == 0)
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (!IsDisposed && !Disposing)
+                            Close();
+                    }));
+                }
+            }
+            catch (InvalidOperationException)
+            {
+                // The window can begin closing between the hook event and dispatch.
+            }
+            catch (ObjectDisposedException)
+            {
+                // The window was already disposed.
+            }
+        }
+
+        return CallNextHookEx(_mouseHook, code, message, data);
+    }
+
+    private static bool IsMouseButtonDown(int message) =>
+        message is WmLButtonDown or WmRButtonDown or WmMButtonDown or WmXButtonDown;
+
+    private QuickActionButton CreateActionButton(QuickActionDefinition action)
     {
         using var icon = ShellIconLoader.LoadFromLibrary(action.IconLibrary, action.IconResourceId);
         using var sourceBitmap = (icon ?? action.FallbackIcon).ToBitmap();
         var image = new Bitmap(sourceBitmap, new Size(32, 32));
         _buttonImages.Add(image);
 
-        var button = new Button
+        var button = new QuickActionButton
         {
             Text = action.Caption,
             Dock = DockStyle.Fill,
@@ -1714,7 +1731,9 @@ internal sealed class QuickActionsForm : Form
             ImageAlign = ContentAlignment.MiddleCenter,
             TextAlign = ContentAlignment.BottomCenter,
             Font = new Font(SystemFonts.DefaultFont.FontFamily, 8.25f),
-            Image = image
+            Image = image,
+            TabStop = false,
+            CausesValidation = false
         };
         button.FlatAppearance.BorderSize = 0;
         button.Click += async (_, _) =>
@@ -1724,7 +1743,6 @@ internal sealed class QuickActionsForm : Form
 
             button.Enabled = false;
             _actionsInProgress++;
-            _deactivateCheckTimer.Stop();
             try
             {
                 await action.Action();
@@ -1734,14 +1752,6 @@ internal sealed class QuickActionsForm : Form
                 _actionsInProgress = Math.Max(0, _actionsInProgress - 1);
                 if (!IsDisposed && !button.IsDisposed)
                     button.Enabled = true;
-
-                // If scrcpy stole focus while this action was still running,
-                // schedule the dismissal/foreground check now that it has ended.
-                if (!IsDisposed && !ContainsFocus && _actionsInProgress == 0)
-                {
-                    _deactivateCheckTimer.Stop();
-                    _deactivateCheckTimer.Start();
-                }
             }
         };
         return button;
@@ -1751,10 +1761,11 @@ internal sealed class QuickActionsForm : Form
     {
         if (disposing)
         {
-            _deactivateCheckTimer.Stop();
-            _deactivateCheckTimer.Dispose();
-            _scrcpyForegroundMonitor.Stop();
-            _scrcpyForegroundMonitor.Dispose();
+            if (_mouseHook != IntPtr.Zero)
+            {
+                UnhookWindowsHookEx(_mouseHook);
+                _mouseHook = IntPtr.Zero;
+            }
 
             foreach (var image in _buttonImages)
                 image.Dispose();
@@ -1932,13 +1943,14 @@ internal static class TaskbarPositioning
 
 internal sealed class SettingsForm : Form
 {
-    private const string AppVersion = "ver4";
+    private const string AppVersion = "ver5";
 
     private readonly TextBox _ipText = new();
     private readonly TextBox _serialText = new();
     private readonly TextBox _adbText = new();
     private readonly TextBox _scrcpyText = new();
     private readonly TextBox _pinText = new();
+    private readonly NumericUpDown _pinDelayInput = new();
     private readonly TextBox _argumentsText = new();
     private readonly Button _clearPinButton = new();
     private readonly System.Windows.Forms.Timer _clearPinConfirmTimer = new() { Interval = 3000 };
@@ -1966,6 +1978,7 @@ internal sealed class SettingsForm : Form
     public bool StartWithWindows => _startupCheck.Checked;
     public string ShortcutModifier => _shortcutModifier.SelectedValue?.ToString() ?? "";
     public string NewUnlockPin => _pinText.Text;
+    public int UnlockPinDelayMs => decimal.ToInt32(_pinDelayInput.Value);
     public bool RemoveSavedUnlockPin => _removeSavedUnlockPin;
     public bool DisableUnlockButton => _disableUnlockCheck.Checked;
     public bool DisableBrightnessButton => _disableBrightnessCheck.Checked;
@@ -2002,6 +2015,11 @@ internal sealed class SettingsForm : Form
         _pinText.PlaceholderText = _hasSavedPin
             ? "PIN saved securely — enter a new one to replace"
             : "Enter a 4–16 digit PIN";
+        _pinDelayInput.Minimum = 500;
+        _pinDelayInput.Maximum = 10000;
+        _pinDelayInput.Increment = 100;
+        _pinDelayInput.Value = Math.Clamp(settings.UnlockPinDelayMs, 500, 10000);
+        _pinDelayInput.TextAlign = HorizontalAlignment.Right;
         _clearPinButton.Text = _hasSavedPin ? "Clear saved PIN" : "No saved PIN";
         _clearPinButton.Enabled = _hasSavedPin;
         _clearPinButton.Width = 116;
@@ -2036,6 +2054,8 @@ internal sealed class SettingsForm : Form
             "Optional numeric phone lock PIN. Characters are masked and the saved value is encrypted with Windows DPAPI for this Windows user. Leave blank to keep an existing PIN.");
         _toolTip.SetToolTip(_clearPinButton,
             "Click once, then click Are you sure? within three seconds to immediately clear the saved PIN from the settings file.");
+        _toolTip.SetToolTip(_pinDelayInput,
+            "How long ADB Buddy waits after the swipe before sending the PIN digits. Increase this for slower lock-screen animations.");
 
         _startupCheck.Text = "Start ADB Buddy with Windows";
         _startupCheck.Checked = settings.StartWithWindows;
@@ -2247,7 +2267,7 @@ internal sealed class SettingsForm : Form
             RowCount = 5,
             Padding = new Padding(4)
         };
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 258));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 300));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 112));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 74));
@@ -2264,13 +2284,13 @@ internal sealed class SettingsForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 3,
-            RowCount = 5,
+            RowCount = 6,
             Padding = new Padding(4, 6, 4, 2)
         };
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 178));
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 116));
-        for (var i = 0; i < 5; i++)
+        for (var i = 0; i < 6; i++)
             fields.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
 
         AddField(fields, 0, "Phone IPv4 address", _ipText,
@@ -2298,6 +2318,29 @@ internal sealed class SettingsForm : Form
         fields.Controls.Add(_clearPinButton, 2, 4);
         _toolTip.SetToolTip(pinLabel, "Stores a numeric PIN for the Unlock quick-action button. The PIN is never displayed as plain text.");
         _toolTip.SetToolTip(_pinText, "Type the phone PIN without it being shown. Leave blank to preserve the currently saved PIN.");
+
+        var delayLabel = new Label
+        {
+            Text = "PIN keypad delay after swipe",
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            ForeColor = Color.FromArgb(53, 67, 84)
+        };
+        _pinDelayInput.Dock = DockStyle.Left;
+        _pinDelayInput.Width = 110;
+        _pinDelayInput.Margin = new Padding(3, 7, 8, 7);
+        var delayUnit = new Label
+        {
+            Text = "milliseconds",
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            ForeColor = Color.FromArgb(105, 116, 130)
+        };
+        fields.Controls.Add(delayLabel, 0, 5);
+        fields.Controls.Add(_pinDelayInput, 1, 5);
+        fields.Controls.Add(delayUnit, 2, 5);
+        _toolTip.SetToolTip(delayLabel, "Wait after swiping to the lock screen before typing the PIN.");
+        _toolTip.SetToolTip(delayUnit, "Set a longer delay if your phone takes longer to display the PIN keypad.");
         connection.Controls.Add(fields);
 
         var mirror = new GroupBox
