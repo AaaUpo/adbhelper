@@ -1582,7 +1582,6 @@ internal sealed class QuickActionsForm : Form
     private readonly LowLevelMouseProc _mouseHookCallback;
     private IntPtr _mouseHook;
     private int _outsideDismissPending;
-    private int _actionsInProgress;
 
     private delegate IntPtr LowLevelMouseProc(int code, IntPtr message, IntPtr data);
 
@@ -1698,13 +1697,13 @@ internal sealed class QuickActionsForm : Form
                     }));
                 }
             }
-            catch (InvalidOperationException)
-            {
-                // The window can begin closing between the hook event and dispatch.
-            }
             catch (ObjectDisposedException)
             {
                 // The window was already disposed.
+            }
+            catch (InvalidOperationException)
+            {
+                // The window can begin closing between the hook event and dispatch.
             }
         }
 
@@ -1742,14 +1741,12 @@ internal sealed class QuickActionsForm : Form
                 return;
 
             button.Enabled = false;
-            _actionsInProgress++;
             try
             {
                 await action.Action();
             }
             finally
             {
-                _actionsInProgress = Math.Max(0, _actionsInProgress - 1);
                 if (!IsDisposed && !button.IsDisposed)
                     button.Enabled = true;
             }
