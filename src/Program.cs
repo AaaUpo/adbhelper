@@ -47,6 +47,10 @@ internal sealed class AppSettings
     public bool DisableMirrorButton { get; set; }
     public bool DisableQuickActionsWidget { get; set; }
     public int UnlockPinDelayMs { get; set; } = 1500;
+    public string UnlockDisplaySizeMode { get; set; } = "ip";
+    public int ManualDisplayWidth { get; set; } = 1080;
+    public int ManualDisplayHeight { get; set; } = 1920;
+    public Dictionary<string, string> UnlockDisplaySizeCache { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 internal sealed record DiscoveredAdbService(string Instance, string Ip, int Port)
@@ -476,42 +480,46 @@ internal sealed class TrayApplicationContext : ApplicationContext
             var adb = ResolveExecutable(_settings.AdbPath, "adb.exe")
                       ?? throw new InvalidOperationException("adb.exe was not found.");
 
-            // Read the active display dimensions before waking, so the wake
-            // command can be followed immediately by the upward swipe.
-            var sizeResult = await RunAdbForDeviceAsync(adb, _currentSerial, new[] { "shell", "wm", "size" });
-            EnsureAdbOperationSucceeded(sizeResult, "Could not read the phone display size");
-            var (width, height) = ParseDisplaySize(sizeResult.StdOut);
+            SetStatus("Preparing phone unlock…");
+            Log($"Unlock requested for {_currentSerial}.");
 
-            var wakeResult = await RunAdbForDeviceAsync(adb, _currentSerial,
-                new[] { "shell", "input", "keyevent", "224" });
-            EnsureAdbOperationSucceeded(wakeResult, "Could not wake the phone display");
+            // This action is intended after mirroring has already woken the display.
+            // Do not send a wake key event here.
+            var (width, height, cacheDescription) =
+                await ResolveUnlockDisplaySizeAsync(adb, _currentSerial);
+
             var centerX = Math.Max(1, width / 2);
             var startY = Math.Max(1, (int)Math.Round(height * 0.9375));
             var endY = Math.Max(1, (int)Math.Round(height * 0.3125));
+
+            SetStatus("Swiping to PIN keypad…");
+            Log($"Unlock swipe using {width}x{height} ({cacheDescription}).");
 
             var swipeResult = await RunAdbForDeviceAsync(adb, _currentSerial,
                 new[] { "shell", "input", "swipe", centerX.ToString(), startY.ToString(),
                     centerX.ToString(), endY.ToString(), "50" });
             EnsureAdbOperationSucceeded(swipeResult, "Could not swipe to the phone PIN screen");
+            Log("Unlock swipe command completed.");
 
-            // Wait after the swipe for the lock-screen PIN keypad to become ready.
-            // Clamp the persisted value as a safeguard against invalid/hand-edited settings.
             var keypadDelayMs = Math.Clamp(_settings.UnlockPinDelayMs, 500, 10000);
+            SetStatus($"Waiting {keypadDelayMs} ms for PIN keypad…");
             await Task.Delay(keypadDelayMs);
 
-            // Android keycodes 7..16 map to digits 0..9. PIN contents never enter logs
-            // or command text as a literal string.
+            // Android keycodes 7..16 map to digits 0..9. No Enter key is sent.
             var keyEvents = new List<string> { "shell", "input", "keyevent" };
             foreach (var digit in pin)
                 keyEvents.Add((7 + (digit - '0')).ToString());
 
+            SetStatus("Sending PIN digits…");
             var keyResult = await RunAdbForDeviceAsync(adb, _currentSerial, keyEvents);
             EnsureAdbOperationSucceeded(keyResult, "Could not inject the phone PIN key events");
-            SetStatus("Phone unlock sequence sent");
-            Log($"Phone unlock key sequence sent to {_currentSerial}.");
+
+            SetStatus($"PIN digits sent ({pin.Length} digits)");
+            Log($"Phone PIN digit events sent to {_currentSerial} ({pin.Length} digits; no Enter key).");
         }
         catch (Exception ex)
         {
+            SetStatus("Phone unlock failed — see log");
             Log($"Phone unlock failed: {ex.Message}");
             MessageBox.Show($"Could not send the phone unlock sequence.{Environment.NewLine}{Environment.NewLine}{ex.Message}",
                 "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -523,29 +531,114 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
+    private async Task<(int Width, int Height, string CacheDescription)> ResolveUnlockDisplaySizeAsync(
+        string adb, string serial)
+    {
+        var mode = (_settings.UnlockDisplaySizeMode ?? "ip").Trim().ToLowerInvariant();
+
+        if (mode == "manual")
+        {
+            if (!IsValidDisplaySize(_settings.ManualDisplayWidth, _settings.ManualDisplayHeight))
+                throw new InvalidOperationException("The manual display dimensions are invalid. Set them in Settings.");
+
+            return (_settings.ManualDisplayWidth, _settings.ManualDisplayHeight, "manual dimensions");
+        }
+
+        string cacheKey;
+        if (mode == "serial")
+        {
+            cacheKey = "serial:" + serial.Trim().ToLowerInvariant();
+        }
+        else
+        {
+            var ip = GetCurrentPhoneIp(serial, _currentEndpoint, _settings.TargetIp);
+            if (string.IsNullOrWhiteSpace(ip))
+            {
+                throw new InvalidOperationException(
+                    "Cannot determine the phone's IPv4 address for display-size caching. " +
+                    "Set Phone IPv4 address in Settings, or choose 'Per device serial' or 'Manual dimensions'.");
+            }
+
+            // Do not include the ADB TCP port in this cache key.
+            cacheKey = "ip:" + ip;
+        }
+
+        _settings.UnlockDisplaySizeCache ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (_settings.UnlockDisplaySizeCache.TryGetValue(cacheKey, out var cached)
+            && TryParseDisplaySize(cached, out var cachedWidth, out var cachedHeight))
+        {
+            Log($"Using cached phone display dimensions {cachedWidth}x{cachedHeight} for {cacheKey}.");
+            return (cachedWidth, cachedHeight, cacheKey + " (cached)");
+        }
+
+        // Query wm size only the first time this IP/serial is encountered.
+        var sizeResult = await RunAdbForDeviceAsync(adb, serial, new[] { "shell", "wm", "size" });
+        EnsureAdbOperationSucceeded(sizeResult, "Could not read the phone display size");
+        if (!TryParseDisplaySize(sizeResult.StdOut, out var width, out var height))
+        {
+            throw new InvalidOperationException(
+                "Android did not return a readable display size. Choose Manual dimensions in Settings, " +
+                "or check the ADB connection and try again.");
+        }
+
+        _settings.UnlockDisplaySizeCache[cacheKey] = $"{width}x{height}";
+        if (!SaveSettings())
+        {
+            _settings.UnlockDisplaySizeCache.Remove(cacheKey);
+            throw new InvalidOperationException("Could not save the display-size cache. Check the settings file permissions and try again.");
+        }
+
+        Log($"Cached phone display dimensions {width}x{height} for {cacheKey}.");
+        return (width, height, cacheKey + " (newly cached)");
+    }
+
+    private static string? GetCurrentPhoneIp(params string?[] candidates)
+    {
+        foreach (var candidate in candidates)
+        {
+            if (string.IsNullOrWhiteSpace(candidate))
+                continue;
+
+            var value = candidate.Trim();
+            if (IPAddress.TryParse(value, out var directAddress)
+                && directAddress.AddressFamily == AddressFamily.InterNetwork)
+                return directAddress.ToString();
+
+            var match = Regex.Match(value,
+                @"^(?<ip>(?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?$");
+            if (match.Success
+                && IPAddress.TryParse(match.Groups["ip"].Value, out var address)
+                && address.AddressFamily == AddressFamily.InterNetwork)
+                return address.ToString();
+        }
+
+        return null;
+    }
+
+    private static bool IsValidDisplaySize(int width, int height) =>
+        width is >= 100 and <= 20000 && height is >= 100 and <= 20000;
+
+    private static bool TryParseDisplaySize(string output, out int width, out int height)
+    {
+        width = 0;
+        height = 0;
+        var matches = Regex.Matches(output ?? "",
+            @"(?:(?:Physical|Override)\s+size:\s*)?(?<width>\d+)x(?<height>\d+)",
+            RegexOptions.IgnoreCase);
+        if (matches.Count == 0)
+            return false;
+
+        // Android can report both Physical and Override; the last is active.
+        var match = matches[matches.Count - 1];
+        return int.TryParse(match.Groups["width"].Value, out width)
+            && int.TryParse(match.Groups["height"].Value, out height)
+            && IsValidDisplaySize(width, height);
+    }
+
     private static void EnsureAdbOperationSucceeded(ProcessResult result, string operation)
     {
         if (result.ExitCode != 0)
             throw new InvalidOperationException($"{operation}: {FirstUsefulLine(result.StdErr, result.StdOut)}");
-    }
-
-    private static (int Width, int Height) ParseDisplaySize(string output)
-    {
-        var matches = Regex.Matches(output ?? "",
-            @"(?:Physical|Override)\s+size:\s*(?<width>\d+)x(?<height>\d+)",
-            RegexOptions.IgnoreCase);
-
-        if (matches.Count == 0)
-            return (1080, 1920);
-
-        // wm size prints Physical first and Override second; use the last active size.
-        var match = matches[matches.Count - 1];
-        if (int.TryParse(match.Groups["width"].Value, out var width)
-            && int.TryParse(match.Groups["height"].Value, out var height)
-            && width > 0 && height > 0)
-            return (width, height);
-
-        return (1080, 1920);
     }
 
     private async Task RunBrightnessAsync()
@@ -983,7 +1076,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
-        var form = new SettingsForm(_settings, OpenLog, ClearSavedUnlockPin);
+        var form = new SettingsForm(_settings, OpenLog, ClearSavedUnlockPin, ClearDisplaySizeCache);
         _settingsForm = form;
         form.FormClosed += (_, _) =>
         {
@@ -995,6 +1088,24 @@ internal sealed class TrayApplicationContext : ApplicationContext
         };
         form.Show();
         form.Activate();
+    }
+
+    private bool ClearDisplaySizeCache()
+    {
+        _settings.UnlockDisplaySizeCache ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (_settings.UnlockDisplaySizeCache.Count == 0)
+            return true;
+
+        var previous = new Dictionary<string, string>(_settings.UnlockDisplaySizeCache, StringComparer.OrdinalIgnoreCase);
+        _settings.UnlockDisplaySizeCache.Clear();
+        if (!SaveSettings())
+        {
+            _settings.UnlockDisplaySizeCache = previous;
+            return false;
+        }
+
+        Log("Cached phone display dimensions cleared.");
+        return true;
     }
 
     private bool ClearSavedUnlockPin()
@@ -1050,6 +1161,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _settings.DisableMirrorButton = form.DisableMirrorButton;
         _settings.DisableQuickActionsWidget = form.DisableQuickActionsWidget;
         _settings.UnlockPinDelayMs = form.UnlockPinDelayMs;
+        _settings.UnlockDisplaySizeMode = form.UnlockDisplaySizeMode;
+        _settings.ManualDisplayWidth = form.ManualDisplayWidth;
+        _settings.ManualDisplayHeight = form.ManualDisplayHeight;
         _settings.EncryptedUnlockPin = encryptedPin;
 
         _quickActions?.Close();
@@ -1564,10 +1678,107 @@ internal sealed class ClipboardWatcher : NativeWindow, IDisposable
     }
 }
 
-internal sealed class QuickActionButton : Button
+internal sealed class QuickActionButton : Control
 {
-    // Do not show the dotted keyboard focus rectangle when the widget loses focus.
+    private bool _hovered;
+    private bool _pressed;
+    public Image? ActionImage { get; set; }
+
+    public QuickActionButton()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                 | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.Selectable, false);
+        TabStop = false;
+        Cursor = Cursors.Hand;
+        BackColor = SystemColors.Control;
+        Font = new Font(SystemFonts.DefaultFont.FontFamily, 8.25f);
+        AccessibleRole = AccessibleRole.PushButton;
+    }
+
     protected override bool ShowFocusCues => false;
+
+    protected override void OnMouseEnter(EventArgs e)
+    {
+        _hovered = true;
+        Invalidate();
+        base.OnMouseEnter(e);
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        _hovered = false;
+        _pressed = false;
+        Invalidate();
+        base.OnMouseLeave(e);
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        if (e.Button == MouseButtons.Left && Enabled)
+        {
+            _pressed = true;
+            Capture = true;
+            Invalidate();
+        }
+        base.OnMouseDown(e);
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        var invokeClick = e.Button == MouseButtons.Left && _pressed
+            && ClientRectangle.Contains(e.Location) && Enabled;
+        _pressed = false;
+        Capture = false;
+        Invalidate();
+        base.OnMouseUp(e);
+        if (invokeClick)
+            ActionInvoked?.Invoke(this, EventArgs.Empty);
+    }
+
+    public event EventHandler? ActionInvoked;
+
+    protected override void OnEnabledChanged(EventArgs e)
+    {
+        _pressed = false;
+        Invalidate();
+        base.OnEnabledChanged(e);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var bounds = ClientRectangle;
+        if (bounds.Width <= 0 || bounds.Height <= 0)
+            return;
+
+        var background = _pressed ? SystemColors.ControlDark
+            : _hovered && Enabled ? SystemColors.ControlLight
+            : SystemColors.Control;
+        using (var brush = new SolidBrush(background))
+            e.Graphics.FillRectangle(brush, bounds);
+
+        if (_hovered && Enabled)
+        {
+            using var border = new Pen(SystemColors.ControlDark);
+            e.Graphics.DrawRectangle(border, 0, 0,
+                Math.Max(0, bounds.Width - 1), Math.Max(0, bounds.Height - 1));
+        }
+
+        if (ActionImage is { } icon)
+        {
+            const int iconSize = 32;
+            var destination = new Rectangle((bounds.Width - iconSize) / 2,
+                Math.Max(7, (bounds.Height - iconSize - 25) / 2), iconSize, iconSize);
+            e.Graphics.DrawImage(icon, destination);
+        }
+
+        var textBounds = new Rectangle(3, Math.Max(0, bounds.Height - 30),
+            Math.Max(0, bounds.Width - 6), 25);
+        TextRenderer.DrawText(e.Graphics, Text, Font, textBounds,
+            Enabled ? SystemColors.ControlText : SystemColors.GrayText,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter
+            | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+    }
 }
 
 internal sealed class QuickActionsForm : Form
@@ -1620,7 +1831,6 @@ internal sealed class QuickActionsForm : Form
     public QuickActionsForm(IReadOnlyList<QuickActionDefinition> actions)
     {
         _mouseHookCallback = GlobalMouseHookCallback;
-
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         ShowIcon = false;
@@ -1630,7 +1840,6 @@ internal sealed class QuickActionsForm : Form
         BackColor = SystemColors.Control;
         Padding = new Padding(6);
         ClientSize = new Size(12 + actions.Count * 96, 108);
-        KeyPreview = true;
 
         var panel = new TableLayoutPanel
         {
@@ -1638,18 +1847,18 @@ internal sealed class QuickActionsForm : Form
             ColumnCount = actions.Count,
             RowCount = 1,
             Padding = System.Windows.Forms.Padding.Empty,
-            Margin = System.Windows.Forms.Padding.Empty
+            Margin = System.Windows.Forms.Padding.Empty,
+            TabStop = false
         };
         var columnWidth = 100F / actions.Count;
         for (var i = 0; i < actions.Count; i++)
             panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, columnWidth));
         panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-
         for (var i = 0; i < actions.Count; i++)
             panel.Controls.Add(CreateActionButton(actions[i]), i, 0);
-
         Controls.Add(panel);
 
+        KeyPreview = true;
         KeyDown += (_, e) =>
         {
             if (e.KeyCode == Keys.Escape)
@@ -1663,10 +1872,6 @@ internal sealed class QuickActionsForm : Form
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
-
-        // A low-level mouse hook observes clicks in other processes too. Unlike
-        // Form.Deactivate, it can distinguish a user clicking outside from the
-        // focus change that occurs when scrcpy is launched from this widget.
         var moduleHandle = GetModuleHandle(null);
         _mouseHook = moduleHandle == IntPtr.Zero
             ? IntPtr.Zero
@@ -1680,19 +1885,14 @@ internal sealed class QuickActionsForm : Form
 
     private IntPtr GlobalMouseHookCallback(int code, IntPtr message, IntPtr data)
     {
-        if (code >= 0
-            && IsMouseButtonDown(message.ToInt32())
+        if (code >= 0 && IsMouseButtonDown(message.ToInt32())
             && Volatile.Read(ref _outsideDismissPending) == 0
-            && !IsDisposed
-            && IsHandleCreated)
+            && !IsDisposed && IsHandleCreated)
         {
             try
             {
                 var mouse = Marshal.PtrToStructure<MouseHookData>(data);
                 var clickPoint = new Point(mouse.Point.X, mouse.Point.Y);
-
-                // Widget-button clicks are inside the form and do not dismiss it.
-                // Clicking scrcpy or any other window is outside and closes promptly.
                 if (!Bounds.Contains(clickPoint)
                     && Interlocked.Exchange(ref _outsideDismissPending, 1) == 0)
                 {
@@ -1705,7 +1905,6 @@ internal sealed class QuickActionsForm : Form
             }
             catch (Exception ex)
             {
-                // Never let an exception escape a native hook callback.
                 Debug.WriteLine($"Quick-actions mouse hook callback failed: {ex.Message}");
             }
         }
@@ -1728,21 +1927,13 @@ internal sealed class QuickActionsForm : Form
             Text = action.Caption,
             Dock = DockStyle.Fill,
             Margin = new Padding(3, 4, 3, 4),
-            FlatStyle = FlatStyle.Flat,
-            TextImageRelation = TextImageRelation.ImageAboveText,
-            ImageAlign = ContentAlignment.MiddleCenter,
-            TextAlign = ContentAlignment.BottomCenter,
-            Font = new Font(SystemFonts.DefaultFont.FontFamily, 8.25f),
-            Image = image,
-            TabStop = false,
-            CausesValidation = false
+            ActionImage = image,
+            AccessibleName = action.Caption
         };
-        button.FlatAppearance.BorderSize = 0;
-        button.Click += async (_, _) =>
+        button.ActionInvoked += async (_, _) =>
         {
             if (!button.Enabled || IsDisposed)
                 return;
-
             button.Enabled = false;
             try
             {
@@ -1751,7 +1942,10 @@ internal sealed class QuickActionsForm : Form
             finally
             {
                 if (!IsDisposed && !button.IsDisposed)
+                {
                     button.Enabled = true;
+                    button.Invalidate();
+                }
             }
         };
         return button;
@@ -1766,7 +1960,6 @@ internal sealed class QuickActionsForm : Form
                 UnhookWindowsHookEx(_mouseHook);
                 _mouseHook = IntPtr.Zero;
             }
-
             foreach (var image in _buttonImages)
                 image.Dispose();
             _buttonImages.Clear();
@@ -1943,7 +2136,7 @@ internal static class TaskbarPositioning
 
 internal sealed class SettingsForm : Form
 {
-    private const string AppVersion = "ver5";
+    private const string AppVersion = "ver6";
 
     private readonly TextBox _ipText = new();
     private readonly TextBox _serialText = new();
@@ -1951,6 +2144,11 @@ internal sealed class SettingsForm : Form
     private readonly TextBox _scrcpyText = new();
     private readonly TextBox _pinText = new();
     private readonly NumericUpDown _pinDelayInput = new();
+    private readonly ComboBox _displaySizeMode = new();
+    private readonly NumericUpDown _manualDisplayWidthInput = new();
+    private readonly NumericUpDown _manualDisplayHeightInput = new();
+    private readonly TextBox _cachedDisplaySizesText = new();
+    private readonly Button _clearDisplayCacheButton = new();
     private readonly TextBox _argumentsText = new();
     private readonly Button _clearPinButton = new();
     private readonly System.Windows.Forms.Timer _clearPinConfirmTimer = new() { Interval = 3000 };
@@ -1966,6 +2164,7 @@ internal sealed class SettingsForm : Form
     private readonly ComboBox _shortcutModifier = new();
     private readonly ToolTip _toolTip = new();
     private readonly Func<bool> _clearSavedPinAction;
+    private readonly Func<bool> _clearDisplayCacheAction;
 
     private bool _updatingWidgetState;
     private bool _widgetAutoDisabledByButtons;
@@ -1979,6 +2178,14 @@ internal sealed class SettingsForm : Form
     public string ShortcutModifier => _shortcutModifier.SelectedValue?.ToString() ?? "";
     public string NewUnlockPin => _pinText.Text;
     public int UnlockPinDelayMs => decimal.ToInt32(_pinDelayInput.Value);
+    public string UnlockDisplaySizeMode => _displaySizeMode.SelectedIndex switch
+    {
+        1 => "serial",
+        2 => "manual",
+        _ => "ip"
+    };
+    public int ManualDisplayWidth => decimal.ToInt32(_manualDisplayWidthInput.Value);
+    public int ManualDisplayHeight => decimal.ToInt32(_manualDisplayHeightInput.Value);
     public bool RemoveSavedUnlockPin => _removeSavedUnlockPin;
     public bool DisableUnlockButton => _disableUnlockCheck.Checked;
     public bool DisableBrightnessButton => _disableBrightnessCheck.Checked;
@@ -1986,9 +2193,14 @@ internal sealed class SettingsForm : Form
     public bool DisableQuickActionsWidget => _disableWidgetCheck.Checked
         || (_disableUnlockCheck.Checked && _disableBrightnessCheck.Checked && _disableMirrorCheck.Checked);
 
-    public SettingsForm(AppSettings settings, Action openLog, Func<bool> clearSavedPinAction)
+    public SettingsForm(
+        AppSettings settings,
+        Action openLog,
+        Func<bool> clearSavedPinAction,
+        Func<bool> clearDisplayCacheAction)
     {
         _clearSavedPinAction = clearSavedPinAction;
+        _clearDisplayCacheAction = clearDisplayCacheAction;
         Text = "ADB Buddy — Settings";
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterScreen;
@@ -2020,6 +2232,31 @@ internal sealed class SettingsForm : Form
         _pinDelayInput.Increment = 100;
         _pinDelayInput.Value = Math.Clamp(settings.UnlockPinDelayMs, 500, 10000);
         _pinDelayInput.TextAlign = HorizontalAlignment.Right;
+
+        _displaySizeMode.DropDownStyle = ComboBoxStyle.DropDownList;
+        _displaySizeMode.Items.AddRange(new object[]
+        {
+            "Cache once per IP address (ignore port)",
+            "Cache once per device serial",
+            "Enter dimensions manually"
+        });
+        _displaySizeMode.SelectedIndex = string.Equals(settings.UnlockDisplaySizeMode, "serial", StringComparison.OrdinalIgnoreCase)
+            ? 1
+            : string.Equals(settings.UnlockDisplaySizeMode, "manual", StringComparison.OrdinalIgnoreCase) ? 2 : 0;
+
+        ConfigureDisplaySizeInput(_manualDisplayWidthInput, settings.ManualDisplayWidth);
+        ConfigureDisplaySizeInput(_manualDisplayHeightInput, settings.ManualDisplayHeight);
+        _displaySizeMode.SelectedIndexChanged += (_, _) => UpdateDisplaySizeControls();
+
+        _cachedDisplaySizesText.ReadOnly = true;
+        _cachedDisplaySizesText.Multiline = true;
+        _cachedDisplaySizesText.WordWrap = false;
+        _cachedDisplaySizesText.ScrollBars = ScrollBars.Vertical;
+        _cachedDisplaySizesText.Text = FormatDisplaySizeCache(settings.UnlockDisplaySizeCache);
+        _clearDisplayCacheButton.Text = "Clear cache";
+        _clearDisplayCacheButton.Enabled = settings.UnlockDisplaySizeCache is { Count: > 0 };
+        _clearDisplayCacheButton.Click += (_, _) => HandleClearDisplayCacheClick();
+
         _clearPinButton.Text = _hasSavedPin ? "Clear saved PIN" : "No saved PIN";
         _clearPinButton.Enabled = _hasSavedPin;
         _clearPinButton.Width = 116;
@@ -2056,6 +2293,12 @@ internal sealed class SettingsForm : Form
             "Click once, then click Are you sure? within three seconds to immediately clear the saved PIN from the settings file.");
         _toolTip.SetToolTip(_pinDelayInput,
             "How long ADB Buddy waits after the swipe before sending the PIN digits. Increase this for slower lock-screen animations.");
+        _toolTip.SetToolTip(_displaySizeMode,
+            "Measure and cache the display once per IPv4 address (without port), once per device serial, or use manually entered dimensions.");
+        _toolTip.SetToolTip(_manualDisplayWidthInput, "Manual display width in pixels, used only in manual mode.");
+        _toolTip.SetToolTip(_manualDisplayHeightInput, "Manual display height in pixels, used only in manual mode.");
+        _toolTip.SetToolTip(_cachedDisplaySizesText, "Cached dimensions are saved by IP address without ADB port, or by exact device serial.");
+        _toolTip.SetToolTip(_clearDisplayCacheButton, "Delete all cached display dimensions. The next unlock will measure the display again in cache mode.");
 
         _startupCheck.Text = "Start ADB Buddy with Windows";
         _startupCheck.Checked = settings.StartWithWindows;
@@ -2195,6 +2438,41 @@ internal sealed class SettingsForm : Form
         _toolTip.SetToolTip(tabs, "Switch between general settings and the scrcpy keyboard/mouse shortcut reference.");
     }
 
+    private static void ConfigureDisplaySizeInput(NumericUpDown input, int value)
+    {
+        input.Minimum = 100;
+        input.Maximum = 20000;
+        input.Increment = 10;
+        input.TextAlign = HorizontalAlignment.Right;
+        input.Value = Math.Clamp(value, 100, 20000);
+    }
+
+    private void UpdateDisplaySizeControls()
+    {
+        var manual = _displaySizeMode.SelectedIndex == 2;
+        _manualDisplayWidthInput.Enabled = manual;
+        _manualDisplayHeightInput.Enabled = manual;
+    }
+
+    private static string FormatDisplaySizeCache(Dictionary<string, string>? cache)
+    {
+        if (cache is null || cache.Count == 0)
+            return "No cached display sizes";
+
+        return string.Join(Environment.NewLine,
+            cache.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(pair => $"{pair.Key}  {pair.Value}"));
+    }
+
+    private void HandleClearDisplayCacheClick()
+    {
+        if (_clearDisplayCacheAction())
+        {
+            _cachedDisplaySizesText.Text = "No cached display sizes";
+            _clearDisplayCacheButton.Enabled = false;
+        }
+    }
+
     private void HandleClearPinButtonClick()
     {
         if (!_hasSavedPin || _removeSavedUnlockPin)
@@ -2264,10 +2542,13 @@ internal sealed class SettingsForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 5,
-            Padding = new Padding(4)
+            RowCount = 6,
+            Padding = new Padding(4),
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink
         };
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 300));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 150));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 112));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 74));
@@ -2414,12 +2695,101 @@ internal sealed class SettingsForm : Form
         _toolTip.SetToolTip(_disableMirrorCheck, "Hides only the Mirror button from the left-click widget. The right-click menu item remains available.");
         _toolTip.SetToolTip(_disableWidgetCheck, "Hides the entire left-click quick-actions widget. If all three buttons are disabled, this is checked automatically.");
 
+        var displaySizeGroup = new GroupBox
+        {
+            Text = "Unlock display dimensions",
+            Dock = DockStyle.Fill,
+            Padding = new Padding(10, 8, 10, 6),
+            ForeColor = Color.FromArgb(43, 57, 75)
+        };
+        var displayLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 3,
+            RowCount = 3,
+            Padding = new Padding(3, 4, 3, 1)
+        };
+        displayLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 178));
+        displayLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        displayLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 116));
+        displayLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+        displayLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
+        displayLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
+
+        var modeLabel = new Label
+        {
+            Text = "Dimension source",
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            ForeColor = Color.FromArgb(53, 67, 84)
+        };
+        _displaySizeMode.Dock = DockStyle.Fill;
+        _displaySizeMode.Margin = new Padding(3, 4, 8, 4);
+        displayLayout.Controls.Add(modeLabel, 0, 0);
+        displayLayout.Controls.Add(_displaySizeMode, 1, 0);
+        displayLayout.SetColumnSpan(_displaySizeMode, 2);
+
+        var manualLabel = new Label
+        {
+            Text = "Manual width × height",
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            ForeColor = Color.FromArgb(53, 67, 84)
+        };
+        var manualRow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Padding = new Padding(0, 2, 0, 0)
+        };
+        _manualDisplayWidthInput.Width = 92;
+        _manualDisplayWidthInput.Margin = new Padding(3, 3, 8, 3);
+        var dimensionSeparator = new Label
+        {
+            Text = "×",
+            AutoSize = true,
+            Margin = new Padding(0, 7, 8, 0),
+            ForeColor = Color.FromArgb(75, 88, 105)
+        };
+        _manualDisplayHeightInput.Width = 92;
+        _manualDisplayHeightInput.Margin = new Padding(0, 3, 8, 3);
+        manualRow.Controls.Add(_manualDisplayWidthInput);
+        manualRow.Controls.Add(dimensionSeparator);
+        manualRow.Controls.Add(_manualDisplayHeightInput);
+        displayLayout.Controls.Add(manualLabel, 0, 1);
+        displayLayout.Controls.Add(manualRow, 1, 1);
+        displayLayout.SetColumnSpan(manualRow, 2);
+
+        var cacheLabel = new Label
+        {
+            Text = "Currently cached sizes",
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            ForeColor = Color.FromArgb(53, 67, 84)
+        };
+        _cachedDisplaySizesText.Dock = DockStyle.Fill;
+        _cachedDisplaySizesText.Margin = new Padding(3, 2, 8, 2);
+        _clearDisplayCacheButton.Dock = DockStyle.Fill;
+        _clearDisplayCacheButton.Margin = new Padding(0, 4, 0, 4);
+        displayLayout.Controls.Add(cacheLabel, 0, 2);
+        displayLayout.Controls.Add(_cachedDisplaySizesText, 1, 2);
+        displayLayout.Controls.Add(_clearDisplayCacheButton, 2, 2);
+        displaySizeGroup.Controls.Add(displayLayout);
+
+        UpdateDisplaySizeControls();
+
         layout.Controls.Add(connection, 0, 0);
-        layout.Controls.Add(mirror, 0, 1);
-        layout.Controls.Add(mirrorHelp, 0, 2);
-        layout.Controls.Add(widget, 0, 3);
-        layout.Controls.Add(options, 0, 4);
-        page.Controls.Add(layout);
+        layout.Controls.Add(displaySizeGroup, 0, 1);
+        layout.Controls.Add(mirror, 0, 2);
+        layout.Controls.Add(mirrorHelp, 0, 3);
+        layout.Controls.Add(widget, 0, 4);
+        layout.Controls.Add(options, 0, 5);
+
+        var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
+        layout.Dock = DockStyle.Top;
+        page.Controls.Add(scroll);
+        scroll.Controls.Add(layout);
     }
 
     private void BuildShortcutsPage(TabPage page, AppSettings settings)
