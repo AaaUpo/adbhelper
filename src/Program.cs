@@ -488,16 +488,17 @@ internal sealed class TrayApplicationContext : ApplicationContext
             var (width, height, cacheDescription) =
                 await ResolveUnlockDisplaySizeAsync(adb, _currentSerial);
 
-            var centerX = Math.Max(1, width / 2);
+            var swipeX = Math.Clamp((int)Math.Round(width * 0.75), 1, width - 1);
             var startY = Math.Max(1, (int)Math.Round(height * 0.9375));
-            var endY = Math.Max(1, (int)Math.Round(height * 0.3125));
+            var swipeDistance = (int)Math.Round(height * 0.46875);
+            var endY = Math.Clamp(startY - swipeDistance, 1, height - 1);
 
             SetStatus("Swiping to PIN keypad…");
-            Log($"Unlock swipe using {width}x{height} ({cacheDescription}).");
+            Log($"Unlock swipe using {width}x{height} at X={swipeX}, Y={startY}→{endY} ({cacheDescription}).");
 
             var swipeResult = await RunAdbForDeviceAsync(adb, _currentSerial,
-                new[] { "shell", "input", "swipe", centerX.ToString(), startY.ToString(),
-                    centerX.ToString(), endY.ToString(), "50" });
+                new[] { "shell", "input", "swipe", swipeX.ToString(), startY.ToString(),
+                    swipeX.ToString(), endY.ToString(), "50" });
             EnsureAdbOperationSucceeded(swipeResult, "Could not swipe to the phone PIN screen");
             Log("Unlock swipe command completed.");
 
@@ -2134,9 +2135,22 @@ internal static class TaskbarPositioning
     }
 }
 
+internal sealed class NoWheelComboBox : ComboBox
+{
+    private const int WmMouseWheel = 0x020A;
+
+    protected override void WndProc(ref Message message)
+    {
+        if (message.Msg == WmMouseWheel && !DroppedDown)
+            return;
+
+        base.WndProc(ref message);
+    }
+}
+
 internal sealed class SettingsForm : Form
 {
-    private const string AppVersion = "ver6";
+    private const string AppVersion = "ver7";
 
     private readonly TextBox _ipText = new();
     private readonly TextBox _serialText = new();
@@ -2144,7 +2158,7 @@ internal sealed class SettingsForm : Form
     private readonly TextBox _scrcpyText = new();
     private readonly TextBox _pinText = new();
     private readonly NumericUpDown _pinDelayInput = new();
-    private readonly ComboBox _displaySizeMode = new();
+    private readonly NoWheelComboBox _displaySizeMode = new();
     private readonly NumericUpDown _manualDisplayWidthInput = new();
     private readonly NumericUpDown _manualDisplayHeightInput = new();
     private readonly TextBox _cachedDisplaySizesText = new();
@@ -2161,7 +2175,7 @@ internal sealed class SettingsForm : Form
     private readonly CheckBox _disableMirrorCheck = new();
     private readonly CheckBox _disableWidgetCheck = new();
     private readonly CheckBox _startupCheck = new();
-    private readonly ComboBox _shortcutModifier = new();
+    private readonly NoWheelComboBox _shortcutModifier = new();
     private readonly ToolTip _toolTip = new();
     private readonly Func<bool> _clearSavedPinAction;
     private readonly Func<bool> _clearDisplayCacheAction;
@@ -2207,8 +2221,8 @@ internal sealed class SettingsForm : Form
         MinimizeBox = true;
         MaximizeBox = false;
         ShowInTaskbar = true;
-        ClientSize = new Size(860, 700);
-        MinimumSize = new Size(820, 660);
+        ClientSize = new Size(860, 900);
+        MinimumSize = new Size(820, 860);
         Font = new Font("Segoe UI", 9F);
         BackColor = Color.FromArgb(245, 247, 250);
         _windowIcon = ShellIconLoader.Load(310) ?? (Icon)SystemIcons.Application.Clone();
@@ -2433,7 +2447,7 @@ internal sealed class SettingsForm : Form
         root.Controls.Add(footer, 0, 2);
 
         Controls.Add(root);
-        AcceptButton = save;
+        AcceptButton = null;
         CancelButton = cancel;
         _toolTip.SetToolTip(tabs, "Switch between general settings and the scrcpy keyboard/mouse shortcut reference.");
     }
@@ -2543,13 +2557,11 @@ internal sealed class SettingsForm : Form
             Dock = DockStyle.Fill,
             ColumnCount = 1,
             RowCount = 6,
-            Padding = new Padding(4),
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink
+            Padding = new Padding(4)
         };
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 300));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 150));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 112));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 178));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 88));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 74));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
@@ -2640,7 +2652,7 @@ internal sealed class SettingsForm : Form
         _argumentsText.Font = new Font("Consolas", 9F);
         mirror.Controls.Add(_argumentsText);
         _toolTip.SetToolTip(_argumentsText,
-            "Arguments passed to scrcpy when mirroring starts. Enter them on one line, separated by spaces. Quotes keep values containing spaces together. The box wraps visually and is three text lines tall.");
+            "Arguments passed to scrcpy when mirroring starts. Enter them on one line, separated by spaces. Quotes keep values containing spaces together. The box wraps visually and is two text lines tall.");
 
         var mirrorHelp = new Label
         {
@@ -2714,7 +2726,7 @@ internal sealed class SettingsForm : Form
         displayLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 116));
         displayLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
         displayLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-        displayLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
+        displayLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 78));
 
         var modeLabel = new Label
         {
@@ -2786,10 +2798,8 @@ internal sealed class SettingsForm : Form
         layout.Controls.Add(widget, 0, 4);
         layout.Controls.Add(options, 0, 5);
 
-        var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
-        layout.Dock = DockStyle.Top;
-        page.Controls.Add(scroll);
-        scroll.Controls.Add(layout);
+        layout.Dock = DockStyle.Fill;
+        page.Controls.Add(layout);
     }
 
     private void BuildShortcutsPage(TabPage page, AppSettings settings)
