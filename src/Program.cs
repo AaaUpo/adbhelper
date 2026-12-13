@@ -1602,6 +1602,9 @@ internal sealed class QuickActionsForm : Form
         public IntPtr ExtraInfo;
     }
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr GetModuleHandle(string? moduleName);
+
     [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr SetWindowsHookEx(
         int hookType, LowLevelMouseProc callback, IntPtr module, uint threadId);
@@ -1664,7 +1667,10 @@ internal sealed class QuickActionsForm : Form
         // A low-level mouse hook observes clicks in other processes too. Unlike
         // Form.Deactivate, it can distinguish a user clicking outside from the
         // focus change that occurs when scrcpy is launched from this widget.
-        _mouseHook = SetWindowsHookEx(WhMouseLl, _mouseHookCallback, IntPtr.Zero, 0);
+        var moduleHandle = GetModuleHandle(null);
+        _mouseHook = moduleHandle == IntPtr.Zero
+            ? IntPtr.Zero
+            : SetWindowsHookEx(WhMouseLl, _mouseHookCallback, moduleHandle, 0);
         if (_mouseHook == IntPtr.Zero)
         {
             var error = Marshal.GetLastWin32Error();
