@@ -2042,17 +2042,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
             lock (_logLock)
             {
-                TrimLogFileToLimit(_logFile);
-                TrimLogFileToLimit(_logFile + ".1");
-
                 if (File.Exists(_logFile)
                     && new FileInfo(_logFile).Length + entryBytes > MaxLogFileBytes)
-                {
-                    var previousLog = _logFile + ".1";
-                    if (File.Exists(previousLog))
-                        File.Delete(previousLog);
-                    File.Move(_logFile, previousLog);
-                }
+                    TrimLogFileToLimit(_logFile, (int)Math.Max(0, MaxLogFileBytes - entryBytes));
 
                 File.AppendAllText(_logFile, entry, Encoding.UTF8);
             }
@@ -2063,13 +2055,12 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
-    private static void TrimLogFileToLimit(string path)
+    private static void TrimLogFileToLimit(string path, int keepBytes)
     {
-        if (!File.Exists(path) || new FileInfo(path).Length <= MaxLogFileBytes)
+        if (!File.Exists(path) || new FileInfo(path).Length <= keepBytes)
             return;
 
         using var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
-        var keepBytes = (int)MaxLogFileBytes;
         stream.Position = Math.Max(0, stream.Length - keepBytes);
 
         var buffer = new byte[keepBytes];
@@ -3385,7 +3376,7 @@ internal sealed class SettingsForm : Form
         _enableLoggingCheck.AutoSize = true;
         _enableLoggingCheck.Margin = new Padding(2, 5, 18, 0);
         _toolTip.SetToolTip(_enableLoggingCheck,
-            "When enabled, diagnostics are written beside AdbBuddy.exe. The active log is limited to 128 KB with one 128 KB backup; unchecking stops new log writes.");
+            "When enabled, diagnostics are written to AdbBuddyData\\adb-buddy.log. The single log file is limited to 128 KB; unchecking stops new log writes.");
         options.Controls.Add(_enableLoggingCheck);
 
         var logButton = new Button
@@ -3398,7 +3389,7 @@ internal sealed class SettingsForm : Form
         };
         logButton.Click += (_, _) => openLog();
         _enableLoggingCheck.CheckedChanged += (_, _) => logButton.Enabled = _enableLoggingCheck.Checked;
-        _toolTip.SetToolTip(logButton, "Open the bounded diagnostic log in Notepad.");
+        _toolTip.SetToolTip(logButton, "Open AdbBuddyData\\adb-buddy.log in Notepad.");
         options.Controls.Add(logButton);
 
         _toolTip.SetToolTip(_disableUnlockCheck, "Hides only the Unlock button from the left-click widget. It does not remove the PIN.");
