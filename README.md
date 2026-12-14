@@ -78,10 +78,20 @@ Enable Clipboard sync (PC ↔ phone) from the right-click menu. The first activa
 
 Make sure scrcpy-noconsole.vbs is in the same folder as scrcpy.exe. You can also select the VBS file directly in Settings.
 
-### Portable storage, logging, command line, and connection recovery (ver8)
+### Portable storage, logging, command line, and connection recovery (ver9)
 
-- ADB Buddy stores `settings.json`, `adb-buddy.log`, `adb-buddy.log.1`, and the extracted clipboard helper APK beside `AdbBuddy.exe`. Existing files in the former Roaming\AdbBuddy folder are migrated there once at first launch.
-- Diagnostic logging is enabled by default, can be disabled in General settings, and is bounded to a 128 KB active file plus one 128 KB backup. Individual messages are truncated if unusually large.
-- Command-line usage: `AdbBuddy.exe --unlock` runs the saved phone-unlock sequence without showing a tray icon; `AdbBuddy.exe --help` prints usage.
-- Settings can create a Start Menu shortcut named `ADB Buddy - Unlock`, targeting `AdbBuddy.exe --unlock`.
-- Connection recovery prefers an already-online configured/current/IP-matching device, disconnects stale offline transports for the configured phone IP, tries every distinct matching mDNS endpoint with verification, refreshes the mDNS list once, and disconnects duplicate same-phone network transports after a successful connection. ADB server restart is not automatic because it can interrupt working USB or unrelated transports.
+- All ADB Buddy application data is stored in the `AdbBuddyData` folder beside `AdbBuddy.exe`: `settings.json`, the single `adb-buddy.log`, and the extracted clipboard helper APK.
+- On the first ver9 launch, if needed, the app copies the ver8 `settings.json` and active `adb-buddy.log` from beside the executable into `AdbBuddyData`. The originals are left in place. It does not read, move, or delete anything in `%APPDATA%\AdbBuddy`; it does not create a `.portable-data-migrated` marker. Any old marker left by ver8 can be deleted manually and will not be recreated.
+- Diagnostic logging is enabled by default, can be disabled in General settings, and uses one file capped at 128 KB. When it reaches the limit, old log content is trimmed in place; no backup log is created.
+- Auto-connect does not poll in the background. There is no five-second timer or twenty-second probe loop. When enabled, the next ADB Buddy action after at least one minute without an action starts a health check in the background while that action immediately uses the currently selected transport. If the check fails, the app runs the multi-endpoint recovery process. If there is no selected device, an explicit action can initiate discovery only when Auto-connect is enabled. With Auto-connect disabled, the app does not scan or reconnect on its own; use Connect now or the explicit `--connect` command. Clipboard synchronization remains a separate opt-in feature and will not reconnect when Auto-connect is disabled.
+- Command-line examples (run from CMD in the folder containing the executable):
+  - `AdbBuddy.exe --help` — list commands.
+  - `AdbBuddy.exe --status` — list current ADB transports without initiating a connection.
+  - `AdbBuddy.exe --connect` — explicitly discover/connect to the configured phone.
+  - `AdbBuddy.exe --disconnect` — disconnect matching Wi-Fi transports for the configured phone IP; USB is left alone.
+  - `AdbBuddy.exe --mirror`, `--brightness`, or `--unlock` — run an action using the saved settings. `--unlock` sends the saved PIN without showing a tray icon.
+  - `AdbBuddy.exe --clipboard on` or `off` — enable or disable clipboard sync.
+  - `AdbBuddy.exe --settings` — open the settings window.
+  - `AdbBuddy.exe --set pin-delay 0` — set the post-swipe PIN delay; accepted range is 0–10000 ms.
+  - Other `--set` names: `ip`, `serial`, `adb`, `scrcpy`, `mirror-arguments`, `auto-connect`, and `logging`. Use quotes in CMD for values containing spaces, for example `AdbBuddy.exe --set mirror-arguments "--no-audio --max-size=1600"`.
+- Connection recovery checks existing online transports, probes them, disconnects stale ones, tries distinct matching mDNS endpoints, refreshes discovery once, and verifies the selected transport. It does not restart the ADB server because that can interrupt USB or unrelated transports.
