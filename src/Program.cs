@@ -1715,7 +1715,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
-        var form = new SettingsForm(_settings, OpenLog, ClearSavedUnlockPin, ClearDisplaySizeCache, CreateUnlockStartMenuShortcut);
+        var form = new SettingsForm(_settings, OpenLog, ClearSavedUnlockPin, ClearDisplaySizeCache);
         _settingsForm = form;
         form.FormClosed += (_, _) =>
         {
@@ -1727,56 +1727,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
         };
         form.Show();
         form.Activate();
-    }
-
-    private void CreateUnlockStartMenuShortcut()
-    {
-        object? shell = null;
-        object? shortcut = null;
-        try
-        {
-            var programsFolder = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
-            Directory.CreateDirectory(programsFolder);
-            var shortcutPath = Path.Combine(programsFolder, "ADB Buddy - Unlock.lnk");
-
-            var shellType = Type.GetTypeFromProgID("WScript.Shell")
-                ?? throw new InvalidOperationException("Windows Script Host is unavailable; the Start Menu shortcut could not be created.");
-            shell = Activator.CreateInstance(shellType)
-                ?? throw new InvalidOperationException("Could not create the Windows Script Host object.");
-
-            shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod,
-                binder: null, target: shell, args: new object[] { shortcutPath })
-                ?? throw new InvalidOperationException("Could not create the shortcut.");
-
-            SetComShortcutProperty(shortcut, "TargetPath", Application.ExecutablePath);
-            SetComShortcutProperty(shortcut, "Arguments", "--unlock");
-            SetComShortcutProperty(shortcut, "WorkingDirectory", _appDirectory);
-            SetComShortcutProperty(shortcut, "Description", "Unlock the configured Android phone with ADB Buddy.");
-            SetComShortcutProperty(shortcut, "IconLocation", Application.ExecutablePath + ",0");
-            shortcut.GetType().InvokeMember("Save", BindingFlags.InvokeMethod,
-                binder: null, target: shortcut, args: Array.Empty<object>());
-
-            MessageBox.Show($"Created Start Menu shortcut:{Environment.NewLine}{shortcutPath}",
-                "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Information);
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show($"Could not create the Start Menu Unlock shortcut.{Environment.NewLine}{Environment.NewLine}{ex.Message}",
-                "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
-        finally
-        {
-            if (shortcut is not null && Marshal.IsComObject(shortcut))
-                Marshal.FinalReleaseComObject(shortcut);
-            if (shell is not null && Marshal.IsComObject(shell))
-                Marshal.FinalReleaseComObject(shell);
-        }
-    }
-
-    private static void SetComShortcutProperty(object shortcut, string propertyName, object value)
-    {
-        shortcut.GetType().InvokeMember(propertyName, BindingFlags.SetProperty,
-            binder: null, target: shortcut, args: new[] { value });
     }
 
     private bool ClearDisplaySizeCache()
@@ -2891,7 +2841,6 @@ internal sealed class SettingsForm : Form
     private readonly ToolTip _toolTip = new();
     private readonly Func<bool> _clearSavedPinAction;
     private readonly Func<bool> _clearDisplayCacheAction;
-    private readonly Action _createUnlockShortcutAction;
 
     private bool _updatingWidgetState;
     private bool _widgetAutoDisabledByButtons;
@@ -2925,12 +2874,10 @@ internal sealed class SettingsForm : Form
         AppSettings settings,
         Action openLog,
         Func<bool> clearSavedPinAction,
-        Func<bool> clearDisplayCacheAction,
-        Action createUnlockShortcutAction)
+        Func<bool> clearDisplayCacheAction)
     {
         _clearSavedPinAction = clearSavedPinAction;
         _clearDisplayCacheAction = clearDisplayCacheAction;
-        _createUnlockShortcutAction = createUnlockShortcutAction;
         Text = "ADB Buddy — Settings";
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterScreen;
@@ -3453,18 +3400,6 @@ internal sealed class SettingsForm : Form
         _enableLoggingCheck.CheckedChanged += (_, _) => logButton.Enabled = _enableLoggingCheck.Checked;
         _toolTip.SetToolTip(logButton, "Open the bounded diagnostic log in Notepad.");
         options.Controls.Add(logButton);
-
-        var unlockShortcutButton = new Button
-        {
-            Text = "Create Unlock shortcut",
-            Width = 150,
-            Height = 29,
-            Margin = new Padding(0, 0, 0, 0)
-        };
-        unlockShortcutButton.Click += (_, _) => _createUnlockShortcutAction();
-        _toolTip.SetToolTip(unlockShortcutButton,
-            "Create a Start Menu shortcut that runs AdbBuddy.exe --unlock without opening another tray icon.");
-        options.Controls.Add(unlockShortcutButton);
 
         _toolTip.SetToolTip(_disableUnlockCheck, "Hides only the Unlock button from the left-click widget. It does not remove the PIN.");
         _toolTip.SetToolTip(_disableBrightnessCheck, "Hides only the Brightness button from the left-click widget. The right-click menu item remains available.");
