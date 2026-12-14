@@ -62,7 +62,7 @@ internal static class Program
         Environment.ExitCode = 2;
     }
 
-    private const string CommandLineHelp =
+    private static readonly string CommandLineHelp =
         "ADB Buddy command line:" + Environment.NewLine
         + "  AdbBuddy.exe                         Start the tray application" + Environment.NewLine
         + "  AdbBuddy.exe --status                Show ADB transports (does not connect)" + Environment.NewLine
