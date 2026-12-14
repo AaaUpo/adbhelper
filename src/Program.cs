@@ -776,7 +776,15 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
         _lastUserActionUtc = now;
         if (shouldCheck && serial is not null)
-            _ = CheckConnectionAfterIdleAsync(serial);
+        {
+            // Queue the probe onto the UI message loop after this action has
+            // returned control, so the existing-transport action starts first.
+            var uiContext = SynchronizationContext.Current;
+            if (uiContext is not null)
+                uiContext.Post(_ => _ = CheckConnectionAfterIdleAsync(serial), null);
+            else
+                _ = CheckConnectionAfterIdleAsync(serial);
+        }
 
         return serial;
     }
