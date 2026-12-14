@@ -1373,7 +1373,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 "This build does not include the Android clipboard helper. Download the latest AdbBuddy-win-x64 build from the repository Actions tab.");
         }
 
-        var apkPath = Path.Combine(_appDirectory, "AdbBuddyClipboard.apk");
+        var apkPath = Path.Combine(_dataDirectory, "AdbBuddyClipboard.apk");
         using (var output = File.Create(apkPath))
             await resource.CopyToAsync(output);
 
