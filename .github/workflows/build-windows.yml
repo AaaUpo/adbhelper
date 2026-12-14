@@ -4,17 +4,57 @@ on:
   workflow_dispatch:
   push:
     branches: [ main ]
+  pull_request:
+    branches: [ main ]
 
 jobs:
-  build:
+  build-clipboard-helper:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+      - name: Install Android build tools
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - name: Build no-UI clipboard helper
+        run: gradle -p android :app:assembleDebug
+      - name: Upload clipboard helper APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: AdbBuddy-clipboard-helper
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+  build-windows:
+    needs: build-clipboard-helper
     runs-on: windows-latest
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+      - name: Download clipboard helper APK
+        uses: actions/download-artifact@v4
+        with:
+          name: AdbBuddy-clipboard-helper
+          path: src/Resources
+      - name: Name embedded helper resource
+        run: Rename-Item src/Resources/app-debug.apk AdbBuddyClipboard.apk
+        shell: pwsh
       - name: Set up .NET 8 SDK
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
+      - name: Extract mirroring icon for the executable
+        run: dotnet run --project .github/tools/IconExtractor/IconExtractor.csproj -c Release -- src/Resources/AdbBuddy.ico
       - name: Publish self-contained single-file app
         run: dotnet publish src/AdbBuddy.csproj -c Release -r win-x64 --self-contained true /p:PublishSingleFile=true /p:IncludeNativeLibrariesForSelfExtract=true -o publish
       - name: Upload executable

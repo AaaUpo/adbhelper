@@ -8,5 +8,11 @@
     <AssemblyName>AdbBuddy</AssemblyName>
     <RootNamespace>AdbBuddy</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon Condition="Exists('Resources\AdbBuddy.ico')">Resources\AdbBuddy.ico</ApplicationIcon>
   </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Resources\AdbBuddyClipboard.apk" Condition="Exists('Resources\AdbBuddyClipboard.apk')">
+      <LogicalName>AdbBuddy.Resources.AdbBuddyClipboard.apk</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
 </Project>
