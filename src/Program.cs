@@ -51,7 +51,7 @@ internal static class Program
         }
 
         if (command is "--status" or "--connect" or "--disconnect" or "--mirror"
-            or "--brightness" or "--unlock" or "--clipboard" or "--settings")
+            or "--brightness" or "--unlock")
         {
             ApplicationConfiguration.Initialize();
             Application.Run(new TrayApplicationContext(commandLineArguments: args));
@@ -71,10 +71,8 @@ internal static class Program
         + "  AdbBuddy.exe --mirror                Start scrcpy with saved arguments" + Environment.NewLine
         + "  AdbBuddy.exe --brightness            Run the Brightness action" + Environment.NewLine
         + "  AdbBuddy.exe --unlock                Send the saved PIN (no Enter)" + Environment.NewLine
-        + "  AdbBuddy.exe --clipboard on|off      Enable or disable clipboard sync" + Environment.NewLine
-        + "  AdbBuddy.exe --settings              Open Settings" + Environment.NewLine
         + "  AdbBuddy.exe --set NAME VALUE        Change a saved setting" + Environment.NewLine
-        + "  --set names: ip, serial, adb, scrcpy, pin-delay, mirror-arguments, auto-connect, logging";
+        + "  --set names: ip, serial, adb, scrcpy, pin-delay, mirror-arguments, auto-connect, clipboard-sync, logging";
 
     private static int ApplyCommandLineSetting(string[] args)
     {
@@ -132,6 +130,14 @@ internal static class Program
                     return 2;
                 }
                 settings.AutoConnect = autoConnect;
+                break;
+            case "clipboard-sync":
+                if (!TryParseOnOff(value, out var clipboardSync))
+                {
+                    WriteConsole("clipboard-sync must be on or off.");
+                    return 2;
+                }
+                settings.ClipboardSyncEnabled = clipboardSync;
                 break;
             case "logging":
                 if (!TryParseOnOff(value, out var logging))
@@ -338,7 +344,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private async Task RunCommandLineOperationAsync(string[] args)
     {
         await Task.Yield();
-        var keepApplicationOpen = args[0].Equals("--settings", StringComparison.OrdinalIgnoreCase);
+        var keepApplicationOpen = false;
         try
         {
             switch (args[0].Trim().ToLowerInvariant())
@@ -366,16 +372,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 case "--unlock":
                     await UnlockPhoneAsync();
                     Program.WriteConsole(_lastUnlockSucceeded ? "PIN digit events sent." : "Unlock failed; see diagnostic log.");
-                    break;
-                case "--clipboard":
-                    if (args.Length != 2 || !Program.TryParseOnOff(args[1], out var clipboardEnabled))
-                        throw new ArgumentException("Usage: AdbBuddy.exe --clipboard on|off");
-                    await SetClipboardSyncAsync(clipboardEnabled, saveSetting: true);
-                    Program.WriteConsole($"Clipboard sync {(clipboardEnabled ? "enabled" : "disabled")}.");
-                    break;
-                case "--settings":
-                    _trayIcon.Visible = true;
-                    ShowSettings();
                     break;
                 default:
                     throw new ArgumentException("Unknown command. Use --help.");
@@ -790,21 +786,25 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     private async Task CheckConnectionAfterIdleAsync(string expectedSerial)
     {
-        if (!await _connectionHealthGate.WaitAsync(0))
+        if (!_settings.AutoConnect || !await _connectionHealthGate.WaitAsync(0))
             return;
 
         try
         {
-            if (!string.Equals(_currentSerial, expectedSerial, StringComparison.OrdinalIgnoreCase))
+            if (!_settings.AutoConnect
+                || !string.Equals(_currentSerial, expectedSerial, StringComparison.OrdinalIgnoreCase))
                 return;
 
             var adb = ResolveExecutable(_settings.AdbPath, "adb.exe");
             if (adb is null || !await VerifyAdbTransportReachableAsync(adb, expectedSerial))
             {
+                if (!_settings.AutoConnect)
+                    return;
                 Log($"Connection {expectedSerial} failed the idle health check; starting recovery.");
                 if (string.Equals(_currentSerial, expectedSerial, StringComparison.OrdinalIgnoreCase))
                     ClearCurrentDevice();
-                await ScanAndConnectAsync(manual: false);
+                if (_settings.AutoConnect)
+                    await ScanAndConnectAsync(manual: false);
             }
             else
             {
