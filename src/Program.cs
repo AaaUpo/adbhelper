@@ -40,22 +40,136 @@ internal static class Program
         AttachConsole(AttachParentProcess);
         if (command is "--help" or "-h" or "/?")
         {
-            WriteConsole("ADB Buddy command line:" + Environment.NewLine
-                + "  AdbBuddy.exe              Start the tray application" + Environment.NewLine
-                + "  AdbBuddy.exe --unlock     Send the saved phone PIN without opening a tray icon" + Environment.NewLine
-                + "  AdbBuddy.exe --help       Show this help");
+            WriteConsole(CommandLineHelp);
             return;
         }
 
-        if (command == "--unlock")
+        if (command == "--set")
+        {
+            Environment.ExitCode = ApplyCommandLineSetting(args.Skip(1).ToArray());
+            return;
+        }
+
+        if (command is "--status" or "--connect" or "--disconnect" or "--mirror"
+            or "--brightness" or "--unlock" or "--clipboard" or "--settings")
         {
             ApplicationConfiguration.Initialize();
-            Application.Run(new TrayApplicationContext(commandLineUnlock: true));
+            Application.Run(new TrayApplicationContext(commandLineArguments: args));
             return;
         }
 
-        WriteConsole($"Unknown command: {args[0]}{Environment.NewLine}Use AdbBuddy.exe --help.");
+        WriteConsole($"Unknown command: {args[0]}{Environment.NewLine}{CommandLineHelp}");
         Environment.ExitCode = 2;
+    }
+
+    private const string CommandLineHelp =
+        "ADB Buddy command line:" + Environment.NewLine
+        + "  AdbBuddy.exe                         Start the tray application" + Environment.NewLine
+        + "  AdbBuddy.exe --status                Show ADB transports (does not connect)" + Environment.NewLine
+        + "  AdbBuddy.exe --connect               Discover and connect to the configured phone" + Environment.NewLine
+        + "  AdbBuddy.exe --disconnect            Disconnect matching Wi-Fi transports (never USB)" + Environment.NewLine
+        + "  AdbBuddy.exe --mirror                Start scrcpy with saved arguments" + Environment.NewLine
+        + "  AdbBuddy.exe --brightness            Run the Brightness action" + Environment.NewLine
+        + "  AdbBuddy.exe --unlock                Send the saved PIN (no Enter)" + Environment.NewLine
+        + "  AdbBuddy.exe --clipboard on|off      Enable or disable clipboard sync" + Environment.NewLine
+        + "  AdbBuddy.exe --settings              Open Settings" + Environment.NewLine
+        + "  AdbBuddy.exe --set NAME VALUE        Change a saved setting" + Environment.NewLine
+        + "  --set names: ip, serial, adb, scrcpy, pin-delay, mirror-arguments, auto-connect, logging";
+
+    private static int ApplyCommandLineSetting(string[] args)
+    {
+        if (args.Length != 2)
+        {
+            WriteConsole("Usage: AdbBuddy.exe --set NAME VALUE" + Environment.NewLine + CommandLineHelp);
+            return 2;
+        }
+
+        var dataDirectory = Path.Combine(AppContext.BaseDirectory, "AdbBuddyData");
+        Directory.CreateDirectory(dataDirectory);
+        var settingsPath = Path.Combine(dataDirectory, "settings.json");
+        AppSettings settings;
+        try
+        {
+            settings = File.Exists(settingsPath)
+                ? JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(settingsPath)) ?? new AppSettings()
+                : new AppSettings();
+        }
+        catch (Exception ex)
+        {
+            WriteConsole("Could not read settings: " + ex.Message);
+            return 1;
+        }
+
+        var name = args[0].Trim().ToLowerInvariant();
+        var value = args[1];
+        switch (name)
+        {
+            case "ip": settings.TargetIp = value; break;
+            case "serial": settings.DeviceSerial = value; break;
+            case "adb": settings.AdbPath = value; break;
+            case "scrcpy": settings.ScrcpyPath = value; break;
+            case "pin-delay":
+                if (!int.TryParse(value, out var delay) || delay is < 0 or > 10000)
+                {
+                    WriteConsole("pin-delay must be an integer from 0 to 10000.");
+                    return 2;
+                }
+                settings.UnlockPinDelayMs = delay;
+                break;
+            case "mirror-arguments": settings.MirrorArguments = value; break;
+            case "auto-connect":
+                if (!TryParseOnOff(value, out var autoConnect))
+                {
+                    WriteConsole("auto-connect must be on or off.");
+                    return 2;
+                }
+                settings.AutoConnect = autoConnect;
+                break;
+            case "logging":
+                if (!TryParseOnOff(value, out var logging))
+                {
+                    WriteConsole("logging must be on or off.");
+                    return 2;
+                }
+                settings.EnableLogging = logging;
+                break;
+            default:
+                WriteConsole($"Unknown setting '{name}'.");
+                return 2;
+        }
+
+        try
+        {
+            var temporary = settingsPath + ".tmp";
+            File.WriteAllText(temporary, JsonSerializer.Serialize(settings,
+                new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(temporary, settingsPath, overwrite: true);
+            WriteConsole($"Saved setting {name}.");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            WriteConsole("Could not save settings: " + ex.Message);
+            return 1;
+        }
+    }
+
+    internal static bool TryParseOnOff(string value, out bool enabled)
+    {
+        if (string.Equals(value, "on", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(value, "true", StringComparison.OrdinalIgnoreCase))
+        {
+            enabled = true;
+            return true;
+        }
+        if (string.Equals(value, "off", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(value, "false", StringComparison.OrdinalIgnoreCase))
+        {
+            enabled = false;
+            return true;
+        }
+        enabled = false;
+        return false;
     }
 
     internal static void WriteConsole(string message)
@@ -120,7 +234,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private static readonly TimeSpan ProcessTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan AdbCandidateTimeout = TimeSpan.FromSeconds(6);
     private static readonly TimeSpan AdbTransportProbeTimeout = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan AdbTransportProbeCache = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan AutoConnectIdleThreshold = TimeSpan.FromMinutes(1);
     private const long MaxLogFileBytes = 128 * 1024;
     private const int MaxLogMessageCharacters = 4000;
     private const string ClipboardPackage = "com.aaaupo.adbhelper";
@@ -128,22 +242,22 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private const int MaxClipboardCharacters = 16000;
 
     private readonly string _appDirectory;
+    private readonly string _dataDirectory;
     private readonly string _settingsFile;
     private readonly string _logFile;
     private readonly NotifyIcon _trayIcon;
     private readonly TrayMenuOwnerWindow _trayMenuOwner;
-    private readonly System.Windows.Forms.Timer _timer;
     private readonly SemaphoreSlim _scanGate = new(1, 1);
     private readonly SemaphoreSlim _clipboardSendGate = new(1, 1);
+    private readonly SemaphoreSlim _connectionHealthGate = new(1, 1);
     private readonly object _logLock = new();
 
     private AppSettings _settings;
-    private readonly bool _commandLineUnlock;
+    private readonly string[]? _commandLineArguments;
     private bool _lastUnlockSucceeded;
     private string? _currentSerial;
     private string? _currentEndpoint;
-    private string? _lastVerifiedTransportSerial;
-    private DateTime _lastTransportVerificationUtc;
+    private DateTime _lastUserActionUtc = DateTime.UtcNow;
     private string? _lastClipboardPushed;
     private string? _clipboardHelperSerial;
     private string? _clipboardScrcpySerial;
@@ -155,25 +269,26 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private bool _nativeMenuOpen;
     private bool _isDisposed;
 
-    public TrayApplicationContext(bool commandLineUnlock = false)
+    public TrayApplicationContext(string[]? commandLineArguments = null)
     {
-        _commandLineUnlock = commandLineUnlock;
+        _commandLineArguments = commandLineArguments;
         _appDirectory = Path.GetFullPath(AppContext.BaseDirectory);
-        Directory.CreateDirectory(_appDirectory);
-        _settingsFile = Path.Combine(_appDirectory, "settings.json");
-        _logFile = Path.Combine(_appDirectory, "adb-buddy.log");
+        _dataDirectory = Path.Combine(_appDirectory, "AdbBuddyData");
+        Directory.CreateDirectory(_dataDirectory);
+        _settingsFile = Path.Combine(_dataDirectory, "settings.json");
+        _logFile = Path.Combine(_dataDirectory, "adb-buddy.log");
 
-        MigrateLegacyAppData();
-        _settings = new AppSettings();
+        CopyAdjacentLegacyFilesWithoutRemovingSources();
         _settings = LoadSettings();
 
         _trayMenuOwner = new TrayMenuOwnerWindow();
 
+        var commandLineMode = _commandLineArguments is not null;
         _trayIcon = new NotifyIcon
         {
             Icon = ShellIconLoader.Load(310) ?? (Icon)SystemIcons.Application.Clone(),
             Text = "ADB Buddy: starting",
-            Visible = !_commandLineUnlock
+            Visible = !commandLineMode
         };
         // Handle both clicks ourselves so the context menu can use an explicit
         // right-of-pointer position instead of the shell's edge-flipped tray placement.
@@ -185,84 +300,117 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 ShowNativeContextMenu();
         };
 
-        _timer = new System.Windows.Forms.Timer { Interval = 5000 };
-        _timer.Tick += async (_, _) =>
+        if (commandLineMode)
         {
-            if (_settings.AutoConnect || _settings.ClipboardSyncEnabled)
-                await ScanAndConnectAsync(manual: false);
-            if (_settings.ClipboardSyncEnabled)
-                EnsureClipboardScrcpyRunning();
-        };
-        if (!_commandLineUnlock)
-            _timer.Start();
-
-        Log(_commandLineUnlock ? "ADB Buddy command-line unlock started." : "ADB Buddy started.");
-        if (_commandLineUnlock)
-            _ = RunCommandLineUnlockAsync();
+            Log("ADB Buddy command-line operation started.");
+            _ = RunCommandLineOperationAsync(_commandLineArguments!);
+        }
         else
         {
-            _ = ScanAndConnectAsync(manual: false);
+            Log("ADB Buddy started.");
             if (_settings.ClipboardSyncEnabled)
-                _ = SetClipboardSyncAsync(true, saveSetting: false);
+                _clipboardWatcher = new ClipboardWatcher(HandleWindowsClipboardChangedAsync);
         }
     }
 
-    private void MigrateLegacyAppData()
+    private void CopyAdjacentLegacyFilesWithoutRemovingSources()
     {
-        var marker = Path.Combine(_appDirectory, ".portable-data-migrated");
-        if (File.Exists(marker))
-            return;
-
-        try
+        // ver8 stored settings and the active log beside the executable.
+        // Copy them only when absent in the new folder; never touch AppData
+        // and never move or delete the original files.
+        foreach (var name in new[] { "settings.json", "adb-buddy.log" })
         {
-            var legacyDirectory = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AdbBuddy");
-            if (Directory.Exists(legacyDirectory)
-                && !string.Equals(
-                    Path.GetFullPath(legacyDirectory).TrimEnd(Path.DirectorySeparatorChar),
-                    Path.GetFullPath(_appDirectory).TrimEnd(Path.DirectorySeparatorChar),
-                    StringComparison.OrdinalIgnoreCase))
-            {
-                foreach (var legacyFile in Directory.GetFiles(legacyDirectory))
-                {
-                    var destination = Path.Combine(_appDirectory, Path.GetFileName(legacyFile));
-                    if (File.Exists(destination))
-                        File.Delete(legacyFile); // The portable copy is authoritative.
-                    else
-                        File.Move(legacyFile, destination);
-                }
-
-                if (!Directory.GetFiles(legacyDirectory).Any()
-                    && !Directory.GetDirectories(legacyDirectory).Any())
-                    Directory.Delete(legacyDirectory);
-            }
-
-            File.WriteAllText(marker, "complete");
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"Could not fully migrate old ADB Buddy data: {ex.Message}");
+            var source = Path.Combine(_appDirectory, name);
+            var destination = Path.Combine(_dataDirectory, name);
+            if (File.Exists(source) && !File.Exists(destination))
+                File.Copy(source, destination, overwrite: false);
         }
     }
 
-    private async Task RunCommandLineUnlockAsync()
+    private async Task RunCommandLineOperationAsync(string[] args)
     {
         await Task.Yield();
+        var keepApplicationOpen = args[0].Equals("--settings", StringComparison.OrdinalIgnoreCase);
         try
         {
-            await UnlockPhoneAsync();
-            Program.WriteConsole(_lastUnlockSucceeded
-                ? "ADB Buddy: PIN digit events were sent successfully."
-                : "ADB Buddy: unlock did not complete. Check the message or adb-buddy.log.");
+            switch (args[0].Trim().ToLowerInvariant())
+            {
+                case "--status":
+                    await PrintStatusAsync();
+                    break;
+                case "--connect":
+                    await ScanAndConnectAsync(manual: false);
+                    Program.WriteConsole(_currentSerial is null ? "No device connected." : $"Connected: {_currentSerial}");
+                    break;
+                case "--disconnect":
+                    await DisconnectConfiguredPhoneAsync();
+                    break;
+                case "--mirror":
+                    await LaunchMirrorAsync();
+                    break;
+                case "--brightness":
+                    await RunBrightnessAsync();
+                    break;
+                case "--unlock":
+                    await UnlockPhoneAsync();
+                    Program.WriteConsole(_lastUnlockSucceeded ? "PIN digit events sent." : "Unlock failed; see diagnostic log.");
+                    break;
+                case "--clipboard":
+                    if (args.Length != 2 || !Program.TryParseOnOff(args[1], out var clipboardEnabled))
+                        throw new ArgumentException("Usage: AdbBuddy.exe --clipboard on|off");
+                    await SetClipboardSyncAsync(clipboardEnabled, saveSetting: true);
+                    Program.WriteConsole($"Clipboard sync {(clipboardEnabled ? "enabled" : "disabled")}.");
+                    break;
+                case "--settings":
+                    _trayIcon.Visible = true;
+                    ShowSettings();
+                    break;
+                default:
+                    throw new ArgumentException("Unknown command. Use --help.");
+            }
         }
         catch (Exception ex)
         {
-            Program.WriteConsole($"ADB Buddy unlock failed: {ex.Message}");
+            Program.WriteConsole("ADB Buddy command failed: " + ex.Message);
+            Environment.ExitCode = 1;
+            keepApplicationOpen = false;
         }
         finally
         {
-            ExitThread();
+            if (!keepApplicationOpen)
+                ExitThread();
         }
+    }
+
+    private async Task PrintStatusAsync()
+    {
+        Program.WriteConsole($"Auto-connect: {(_settings.AutoConnect ? "on" : "off")}");
+        Program.WriteConsole($"Clipboard sync: {(_settings.ClipboardSyncEnabled ? "on" : "off")}");
+        Program.WriteConsole($"Configured IP: {_settings.TargetIp}");
+        var adb = ResolveExecutable(_settings.AdbPath, "adb.exe");
+        if (adb is null)
+        {
+            Program.WriteConsole("ADB: not found");
+            return;
+        }
+        var result = await RunProcessAsync(adb, new[] { "devices", "-l" }, ProcessTimeout);
+        Program.WriteConsole(result.StdOut.TrimEnd());
+        Program.WriteConsole("Status is read-only; it does not initiate a connection.");
+    }
+
+    private async Task DisconnectConfiguredPhoneAsync()
+    {
+        var adb = ResolveExecutable(_settings.AdbPath, "adb.exe")
+                  ?? throw new InvalidOperationException("adb.exe was not found.");
+        var result = await RunProcessAsync(adb, new[] { "devices" }, ProcessTimeout);
+        var targetIp = _settings.TargetIp?.Trim() ?? "";
+        foreach (var device in ParseDevices(result.StdOut).Where(device =>
+                     IsNetworkSerial(device.Serial)
+                     && (string.IsNullOrWhiteSpace(targetIp) || SerialHasIp(device.Serial, targetIp))))
+            await DisconnectAdbEndpointAsync(adb, device.Serial);
+        if (_currentSerial is not null && IsNetworkSerial(_currentSerial))
+            ClearCurrentDevice();
+        Program.WriteConsole("Disconnected matching Wi-Fi ADB transports. USB connections were left untouched.");
     }
 
     private AppSettings LoadSettings()
