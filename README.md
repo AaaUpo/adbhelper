@@ -90,8 +90,7 @@ Make sure scrcpy-noconsole.vbs is in the same folder as scrcpy.exe. You can also
   - `AdbBuddy.exe --connect` — explicitly discover/connect to the configured phone.
   - `AdbBuddy.exe --disconnect` — disconnect matching Wi-Fi transports for the configured phone IP; USB is left alone.
   - `AdbBuddy.exe --mirror`, `--brightness`, or `--unlock` — run an action using the saved settings. `--unlock` sends the saved PIN without showing a tray icon.
-  - `AdbBuddy.exe --clipboard on` or `off` — enable or disable clipboard sync.
-  - `AdbBuddy.exe --settings` — open the settings window.
   - `AdbBuddy.exe --set pin-delay 0` — set the post-swipe PIN delay; accepted range is 0–10000 ms.
-  - Other `--set` names: `ip`, `serial`, `adb`, `scrcpy`, `mirror-arguments`, `auto-connect`, and `logging`. Use quotes in CMD for values containing spaces, for example `AdbBuddy.exe --set mirror-arguments "--no-audio --max-size=1600"`.
+  - Other `--set` names: `ip`, `serial`, `adb`, `scrcpy`, `mirror-arguments`, `auto-connect`, `clipboard-sync`, and `logging`. Use quotes in CMD for values containing spaces, for example `AdbBuddy.exe --set mirror-arguments "--no-audio --max-size=1600"`.
+  - `--set` edits the saved configuration; restart ADB Buddy for a running tray instance to load those changes.
 - Connection recovery checks existing online transports, probes them, disconnects stale ones, tries distinct matching mDNS endpoints, refreshes discovery once, and verifies the selected transport. It does not restart the ADB server because that can interrupt USB or unrelated transports.
