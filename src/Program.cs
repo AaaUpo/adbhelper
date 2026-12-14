@@ -355,6 +355,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
                     break;
                 case "--mirror":
                     await LaunchMirrorAsync();
+                    if (string.IsNullOrWhiteSpace(_currentSerial))
+                        Environment.ExitCode = 1;
+                    else
+                        Program.WriteConsole("scrcpy launch requested.");
                     break;
                 case "--brightness":
                     await RunBrightnessAsync();
@@ -412,9 +416,20 @@ internal sealed class TrayApplicationContext : ApplicationContext
                   ?? throw new InvalidOperationException("adb.exe was not found.");
         var result = await RunProcessAsync(adb, new[] { "devices" }, ProcessTimeout);
         var targetIp = _settings.TargetIp?.Trim() ?? "";
+        var configuredSerial = _settings.DeviceSerial?.Trim() ?? "";
+        var hasTargetIp = IPAddress.TryParse(targetIp, out var parsedTargetIp)
+            && parsedTargetIp.AddressFamily == AddressFamily.InterNetwork;
+        if (!hasTargetIp && string.IsNullOrWhiteSpace(configuredSerial))
+        {
+            Program.WriteConsole("No target IP or serial is configured; refusing to disconnect unrelated Wi-Fi devices.");
+            return;
+        }
+
         foreach (var device in ParseDevices(result.StdOut).Where(device =>
                      IsNetworkSerial(device.Serial)
-                     && (string.IsNullOrWhiteSpace(targetIp) || SerialHasIp(device.Serial, targetIp))))
+                     && ((hasTargetIp && SerialHasIp(device.Serial, parsedTargetIp!.ToString()))
+                         || (!string.IsNullOrWhiteSpace(configuredSerial)
+                             && string.Equals(device.Serial, configuredSerial, StringComparison.OrdinalIgnoreCase)))))
             await DisconnectAdbEndpointAsync(adb, device.Serial);
         if (_currentSerial is not null && IsNetworkSerial(_currentSerial))
             ClearCurrentDevice();
@@ -1033,8 +1048,14 @@ internal sealed class TrayApplicationContext : ApplicationContext
             var serial = await GetDeviceForExplicitActionAsync();
             if (string.IsNullOrWhiteSpace(serial))
             {
-                MessageBox.Show("No ADB device is connected. Use Connect now, or enable Auto-connect.",
-                    "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                if (_commandLineArguments is not null)
+                {
+                    Program.WriteConsole("No ADB device is connected. Use --connect or enable Auto-connect.");
+                    Environment.ExitCode = 1;
+                }
+                else
+                    MessageBox.Show("No ADB device is connected. Use Connect now, or enable Auto-connect.",
+                        "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
 
@@ -1089,8 +1110,14 @@ internal sealed class TrayApplicationContext : ApplicationContext
         catch (Exception ex)
         {
             Log($"Could not launch scrcpy mirror: {ex}");
-            MessageBox.Show($"Could not launch scrcpy.{Environment.NewLine}{Environment.NewLine}{ex.Message}",
-                "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (_commandLineArguments is not null)
+            {
+                Program.WriteConsole("Could not launch scrcpy: " + ex.Message);
+                Environment.ExitCode = 1;
+            }
+            else
+                MessageBox.Show($"Could not launch scrcpy.{Environment.NewLine}{Environment.NewLine}{ex.Message}",
+                    "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
@@ -1179,8 +1206,14 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             SetStatus("Phone unlock failed — see log");
             Log($"Phone unlock failed: {ex.Message}");
-            MessageBox.Show($"Could not send the phone unlock sequence.{Environment.NewLine}{Environment.NewLine}{ex.Message}",
-                "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (_commandLineArguments is not null)
+            {
+                Program.WriteConsole("Unlock failed: " + ex.Message);
+                Environment.ExitCode = 1;
+            }
+            else
+                MessageBox.Show($"Could not send the phone unlock sequence.{Environment.NewLine}{Environment.NewLine}{ex.Message}",
+                    "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         finally
         {
@@ -1306,8 +1339,14 @@ internal sealed class TrayApplicationContext : ApplicationContext
             var serial = await GetDeviceForExplicitActionAsync();
             if (string.IsNullOrWhiteSpace(serial))
             {
-                MessageBox.Show("No ADB device is connected. Use Connect now, or enable Auto-connect.",
-                    "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                if (_commandLineArguments is not null)
+                {
+                    Program.WriteConsole("No ADB device is connected. Use --connect or enable Auto-connect.");
+                    Environment.ExitCode = 1;
+                }
+                else
+                    MessageBox.Show("No ADB device is connected. Use Connect now, or enable Auto-connect.",
+                        "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
 
@@ -1325,8 +1364,14 @@ internal sealed class TrayApplicationContext : ApplicationContext
         catch (Exception ex)
         {
             Log($"Brightness quick action failed: {ex}");
-            MessageBox.Show($"The Brightness action failed.{Environment.NewLine}{Environment.NewLine}{ex.Message}",
-                "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (_commandLineArguments is not null)
+            {
+                Program.WriteConsole("Brightness failed: " + ex.Message);
+                Environment.ExitCode = 1;
+            }
+            else
+                MessageBox.Show($"The Brightness action failed.{Environment.NewLine}{Environment.NewLine}{ex.Message}",
+                    "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
 
@@ -1378,8 +1423,14 @@ internal sealed class TrayApplicationContext : ApplicationContext
             _clipboardWatcher = null;
             StopClipboardScrcpy();
             Log($"Could not enable clipboard sync: {ex}");
-            MessageBox.Show($"Could not enable clipboard sync.{Environment.NewLine}{Environment.NewLine}{ex.Message}",
-                "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (_commandLineArguments is not null)
+            {
+                Program.WriteConsole("Clipboard sync failed: " + ex.Message);
+                Environment.ExitCode = 1;
+            }
+            else
+                MessageBox.Show($"Could not enable clipboard sync.{Environment.NewLine}{Environment.NewLine}{ex.Message}",
+                    "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
 
