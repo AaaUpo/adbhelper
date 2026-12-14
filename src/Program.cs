@@ -819,8 +819,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         _currentSerial = null;
         _currentEndpoint = null;
-        _lastVerifiedTransportSerial = null;
-        _lastTransportVerificationUtc = DateTime.MinValue;
         _lastClipboardPushed = null;
         _clipboardHelperSerial = null;
         StopClipboardScrcpy();
@@ -830,11 +828,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         if (!string.Equals(_currentSerial, serial, StringComparison.OrdinalIgnoreCase))
         {
-            if (!string.Equals(_lastVerifiedTransportSerial, serial, StringComparison.OrdinalIgnoreCase))
-            {
-                _lastVerifiedTransportSerial = null;
-                _lastTransportVerificationUtc = DateTime.MinValue;
-            }
             _lastClipboardPushed = null;
             _clipboardHelperSerial = null;
             StopClipboardScrcpy();
@@ -1076,10 +1069,14 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _lastUnlockSucceeded = false;
         if (string.IsNullOrWhiteSpace(_settings.EncryptedUnlockPin))
         {
-            MessageBox.Show("No phone unlock PIN is saved. Set it in Settings first.",
-                "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            if (!_commandLineUnlock)
+            if (_commandLineArguments is not null)
+                Program.WriteConsole("No phone unlock PIN is saved. Set it in Settings first.");
+            else
+            {
+                MessageBox.Show("No phone unlock PIN is saved. Set it in Settings first.",
+                    "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 ShowSettings();
+            }
             return;
         }
 
@@ -1663,6 +1660,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             switch (selectedCommand)
             {
                 case NativePopupMenu.ConnectNow:
+                    _lastUserActionUtc = DateTime.UtcNow;
                     await ScanAndConnectAsync(manual: true);
                     break;
                 case NativePopupMenu.AutoConnect:
@@ -1817,8 +1815,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
         if (wasClipboardEnabled != _settings.ClipboardSyncEnabled)
             _ = SetClipboardSyncAsync(_settings.ClipboardSyncEnabled, saveSetting: false);
-        else
-            _ = ScanAndConnectAsync(manual: false);
     }
 
     private void OpenLog()
@@ -2802,7 +2798,7 @@ internal sealed class NoWheelComboBox : ComboBox
 
 internal sealed class SettingsForm : Form
 {
-    private const string AppVersion = "ver8";
+    private const string AppVersion = "ver9";
 
     private readonly TextBox _ipText = new();
     private readonly TextBox _serialText = new();
