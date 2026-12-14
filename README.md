@@ -32,7 +32,7 @@ You do not pair using the connection port. _adb-tls-pairing._tcp is used only fo
   - Unlock — assumes scrcpy has already woken the phone, swipes upward to the lock-screen PIN keypad using cached or manually configured display dimensions, waits the configured delay, then injects only the saved numeric PIN key events (no Enter).
 - Right-click the tray icon — opens a standard Windows popup menu. It is placed to the right of and above the pointer when screen space allows, uses the system's normal outside-click dismissal, and includes connection, auto-connect, scrcpy mirroring, Brightness, Unlock phone, clipboard sync, Settings, and Exit controls. The menu uses standard Windows text and checkmarks; no custom menu icons are applied.
 - Clipboard sync (PC ↔ phone) — enables automatic text clipboard synchronization. Windows clipboard text is sent to Android when the clipboard changes; scrcpy handles Android-to-Windows updates. The background scrcpy process has no video, audio, window, or console.
-- Settings — a modeless General / Shortcuts window. It explains each setting on hover, accepts an scrcpy folder or executable path, and keeps the tray menu available while open. The mirror-arguments box accepts one space-separated command line and wraps visually. `ver7` adds a configurable lock-screen keypad delay and a masked phone-unlock PIN field, a double-click confirmation button for clearing the saved PIN, separate controls to hide the widget buttons or the entire widget, and the same mirroring icon on the Settings window and executable.
+- Settings — a modeless General / Shortcuts window. It explains each setting on hover, accepts an scrcpy folder or executable path, and keeps the tray menu available while open. The mirror-arguments box accepts one space-separated command line and wraps visually. `ver8` adds a configurable lock-screen keypad delay and a masked phone-unlock PIN field, a double-click confirmation button for clearing the saved PIN, separate controls to hide the widget buttons or the entire widget, and the same mirroring icon on the Settings window and executable.
 
 ### Phone unlock quick action
 
@@ -77,3 +77,11 @@ Enable Clipboard sync (PC ↔ phone) from the right-click menu. The first activa
 ### scrcpy opens a console
 
 Make sure scrcpy-noconsole.vbs is in the same folder as scrcpy.exe. You can also select the VBS file directly in Settings.
+
+### Portable storage, logging, command line, and connection recovery (ver8)
+
+- ADB Buddy stores `settings.json`, `adb-buddy.log`, `adb-buddy.log.1`, and the extracted clipboard helper APK beside `AdbBuddy.exe`. Existing files in the former Roaming\AdbBuddy folder are migrated there once at first launch.
+- Diagnostic logging is enabled by default, can be disabled in General settings, and is bounded to a 128 KB active file plus one 128 KB backup. Individual messages are truncated if unusually large.
+- Command-line usage: `AdbBuddy.exe --unlock` runs the saved phone-unlock sequence without showing a tray icon; `AdbBuddy.exe --help` prints usage.
+- Settings can create a Start Menu shortcut named `ADB Buddy - Unlock`, targeting `AdbBuddy.exe --unlock`.
+- Connection recovery prefers an already-online configured/current/IP-matching device, disconnects stale offline transports for the configured phone IP, tries every distinct matching mDNS endpoint with verification, refreshes the mDNS list once, and disconnects duplicate same-phone network transports after a successful connection. ADB server restart is not automatic because it can interrupt working USB or unrelated transports.
