@@ -87,6 +87,14 @@ internal static class Program
         var dataDirectory = Path.Combine(AppContext.BaseDirectory, "AdbBuddyData");
         Directory.CreateDirectory(dataDirectory);
         var settingsPath = Path.Combine(dataDirectory, "settings.json");
+        var adjacentSettings = Path.Combine(AppContext.BaseDirectory, "settings.json");
+        if (!File.Exists(settingsPath) && File.Exists(adjacentSettings))
+            File.Copy(adjacentSettings, settingsPath, overwrite: false);
+        var adjacentLog = Path.Combine(AppContext.BaseDirectory, "adb-buddy.log");
+        var dataLog = Path.Combine(dataDirectory, "adb-buddy.log");
+        if (!File.Exists(dataLog) && File.Exists(adjacentLog))
+            File.Copy(adjacentLog, dataLog, overwrite: false);
+
         AppSettings settings;
         try
         {
@@ -735,6 +743,28 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
         if (!_settings.AutoConnect)
         {
+            // Auto-connect off still permits an explicit action to reuse a
+            // transport that ADB already has online. It never issues adb connect
+            // or starts mDNS discovery in this path.
+            var adbExisting = ResolveExecutable(_settings.AdbPath, "adb.exe");
+            if (adbExisting is not null)
+            {
+                var listed = await RunProcessAsync(adbExisting, new[] { "devices", "-l" }, ProcessTimeout);
+                var existing = ChooseConnectedDevice(ParseDevices(listed.StdOut));
+                if (existing is not null)
+                {
+                    SelectCurrentDevice(existing.Serial);
+                    _currentEndpoint = IsNetworkSerial(existing.Serial) ? existing.Serial : null;
+                    SetStatus($"Using existing ADB connection: {existing.Serial}");
+                    if (_settings.ClipboardSyncEnabled)
+                    {
+                        await EnsureClipboardHelperInstalledAsync(adbExisting, existing.Serial);
+                        EnsureClipboardScrcpyRunning();
+                    }
+                    return existing.Serial;
+                }
+            }
+
             SetStatus("Not connected — Auto-connect is off");
             return null;
         }
@@ -1373,6 +1403,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 "This build does not include the Android clipboard helper. Download the latest AdbBuddy-win-x64 build from the repository Actions tab.");
         }
 
+        Directory.CreateDirectory(_dataDirectory);
         var apkPath = Path.Combine(_dataDirectory, "AdbBuddyClipboard.apk");
         using (var output = File.Create(apkPath))
             await resource.CopyToAsync(output);
@@ -1466,14 +1497,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             if (string.Equals(text, _lastClipboardPushed, StringComparison.Ordinal))
                 return;
 
-            var serial = BeginUserAction();
-            if (string.IsNullOrWhiteSpace(serial))
-            {
-                if (!_settings.AutoConnect)
-                    return;
-                await ScanAndConnectAsync(manual: false);
-                serial = _currentSerial;
-            }
+            var serial = await GetDeviceForExplicitActionAsync();
             if (string.IsNullOrWhiteSpace(serial))
                 return;
 
