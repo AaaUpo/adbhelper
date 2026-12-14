@@ -3231,6 +3231,8 @@ internal sealed class SettingsForm : Form
 
     private void PopulateDisplaySizeCacheSelector(Dictionary<string, string>? cache)
     {
+        _cachedDisplaySizesText.ReadOnly = true;
+        _cachedDisplaySizesText.Wrap = false;
         _cachedDisplaySizesText.Items.Clear();
         var entries = cache is null
             ? Array.Empty<string>()
