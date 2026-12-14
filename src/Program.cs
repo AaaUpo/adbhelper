@@ -693,40 +693,83 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
-    private async Task<bool> VerifyAdbTransportReachableAsync(string adb, string serial, bool force)
+    private async Task<bool> VerifyAdbTransportReachableAsync(string adb, string serial, bool force = true)
     {
-        if (!force
-            && string.Equals(_lastVerifiedTransportSerial, serial, StringComparison.OrdinalIgnoreCase)
-            && DateTime.UtcNow - _lastTransportVerificationUtc < AdbTransportProbeCache)
-            return true;
-
         try
         {
             var probe = await RunAdbForDeviceAsync(adb, serial,
                 new[] { "shell", "echo", "ADB_BUDDY_PING" }, AdbTransportProbeTimeout);
             var reachable = probe.ExitCode == 0
                 && probe.StdOut.Contains("ADB_BUDDY_PING", StringComparison.Ordinal);
-
-            if (reachable)
-            {
-                _lastVerifiedTransportSerial = serial;
-                _lastTransportVerificationUtc = DateTime.UtcNow;
-                return true;
-            }
-
-            Log($"ADB device probe failed for {serial}: {FirstUsefulLine(probe.StdErr, probe.StdOut)}");
+            if (!reachable)
+                Log($"ADB device probe failed for {serial}: {FirstUsefulLine(probe.StdErr, probe.StdOut)}");
+            return reachable;
         }
         catch (Exception ex)
         {
             Log($"ADB device probe failed for {serial}: {ex.Message}");
+            return false;
+        }
+    }
+
+    private string? BeginUserAction()
+    {
+        var serial = _currentSerial;
+        var now = DateTime.UtcNow;
+        var shouldCheck = _settings.AutoConnect
+            && !string.IsNullOrWhiteSpace(serial)
+            && now - _lastUserActionUtc >= AutoConnectIdleThreshold;
+
+        _lastUserActionUtc = now;
+        if (shouldCheck && serial is not null)
+            _ = CheckConnectionAfterIdleAsync(serial);
+
+        return serial;
+    }
+
+    private async Task<string?> GetDeviceForExplicitActionAsync()
+    {
+        var serial = BeginUserAction();
+        if (!string.IsNullOrWhiteSpace(serial))
+            return serial;
+
+        if (!_settings.AutoConnect)
+        {
+            SetStatus("Not connected — Auto-connect is off");
+            return null;
         }
 
-        if (string.Equals(_lastVerifiedTransportSerial, serial, StringComparison.OrdinalIgnoreCase))
+        await ScanAndConnectAsync(manual: false);
+        return _currentSerial;
+    }
+
+    private async Task CheckConnectionAfterIdleAsync(string expectedSerial)
+    {
+        if (!await _connectionHealthGate.WaitAsync(0))
+            return;
+
+        try
         {
-            _lastVerifiedTransportSerial = null;
-            _lastTransportVerificationUtc = DateTime.MinValue;
+            if (!string.Equals(_currentSerial, expectedSerial, StringComparison.OrdinalIgnoreCase))
+                return;
+
+            var adb = ResolveExecutable(_settings.AdbPath, "adb.exe");
+            if (adb is null || !await VerifyAdbTransportReachableAsync(adb, expectedSerial))
+            {
+                Log($"Connection {expectedSerial} failed the idle health check; starting recovery.");
+                if (string.Equals(_currentSerial, expectedSerial, StringComparison.OrdinalIgnoreCase))
+                    ClearCurrentDevice();
+                await ScanAndConnectAsync(manual: false);
+            }
+            else
+            {
+                Log($"Connection {expectedSerial} passed the idle health check.");
+            }
         }
-        return false;
+        finally
+        {
+            _connectionHealthGate.Release();
+        }
     }
 
     private async Task DisconnectOfflineTargetConnectionsAsync(string adb, IReadOnlyList<AdbDevice> devices)
@@ -964,9 +1007,13 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         try
         {
-            await ScanAndConnectAsync(manual: true);
-            if (string.IsNullOrWhiteSpace(_currentSerial))
+            var serial = await GetDeviceForExplicitActionAsync();
+            if (string.IsNullOrWhiteSpace(serial))
+            {
+                MessageBox.Show("No ADB device is connected. Use Connect now, or enable Auto-connect.",
+                    "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
+            }
 
             var tools = ResolveScrcpyTools();
             if (tools is null)
@@ -976,7 +1023,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 return;
             }
 
-            var args = new List<string> { "--serial", _currentSerial };
+            var args = new List<string> { "--serial", serial };
             var customArgs = ParseCommandLine(_settings.MirrorArguments);
             var shortcutModifier = _settings.ShortcutModifier?.Trim() ?? "";
             for (var i = 0; i < customArgs.Count; i++)
@@ -1014,7 +1061,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 startInfo.ArgumentList.Add(arg);
 
             Process.Start(startInfo);
-            Log($"Started scrcpy mirror for {_currentSerial} with arguments: {string.Join(' ', args)}");
+            Log($"Started scrcpy mirror for {serial} with arguments: {string.Join(' ', args)}");
         }
         catch (Exception ex)
         {
@@ -1039,9 +1086,14 @@ internal sealed class TrayApplicationContext : ApplicationContext
         char[]? pin = null;
         try
         {
-            await ScanAndConnectAsync(manual: true);
-            if (string.IsNullOrWhiteSpace(_currentSerial))
+            var serial = await GetDeviceForExplicitActionAsync();
+            if (string.IsNullOrWhiteSpace(serial))
+            {
+                if (_commandLineArguments is null)
+                    MessageBox.Show("No ADB device is connected. Use Connect now, or enable Auto-connect.",
+                        "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
+            }
 
             pin = PinProtector.Unprotect(_settings.EncryptedUnlockPin);
             if (pin.Length is < 4 or > 16 || pin.Any(ch => ch is < '0' or > '9'))
@@ -1051,12 +1103,12 @@ internal sealed class TrayApplicationContext : ApplicationContext
                       ?? throw new InvalidOperationException("adb.exe was not found.");
 
             SetStatus("Preparing phone unlock…");
-            Log($"Unlock requested for {_currentSerial}.");
+            Log($"Unlock requested for {serial}.");
 
             // This action is intended after mirroring has already woken the display.
             // Do not send a wake key event here.
             var (width, height, cacheDescription) =
-                await ResolveUnlockDisplaySizeAsync(adb, _currentSerial);
+                await ResolveUnlockDisplaySizeAsync(adb, serial);
 
             var swipeX = Math.Clamp((int)Math.Round(width * 0.75), 1, width - 1);
             var startY = Math.Max(1, (int)Math.Round(height * 0.9375));
@@ -1066,15 +1118,22 @@ internal sealed class TrayApplicationContext : ApplicationContext
             SetStatus("Swiping to PIN keypad…");
             Log($"Unlock swipe using {width}x{height} at X={swipeX}, Y={startY}→{endY} ({cacheDescription}).");
 
-            var swipeResult = await RunAdbForDeviceAsync(adb, _currentSerial,
+            var swipeResult = await RunAdbForDeviceAsync(adb, serial,
                 new[] { "shell", "input", "swipe", swipeX.ToString(), startY.ToString(),
                     swipeX.ToString(), endY.ToString(), "50" });
             EnsureAdbOperationSucceeded(swipeResult, "Could not swipe to the phone PIN screen");
             Log("Unlock swipe command completed.");
 
-            var keypadDelayMs = Math.Clamp(_settings.UnlockPinDelayMs, 500, 10000);
-            SetStatus($"Waiting {keypadDelayMs} ms for PIN keypad…");
-            await Task.Delay(keypadDelayMs);
+            var keypadDelayMs = Math.Clamp(_settings.UnlockPinDelayMs, 0, 10000);
+            if (keypadDelayMs > 0)
+            {
+                SetStatus($"Waiting {keypadDelayMs} ms for PIN keypad…");
+                await Task.Delay(keypadDelayMs);
+            }
+            else
+            {
+                Log("PIN keypad delay is 0 ms; sending digits immediately after the swipe command.");
+            }
 
             // Android keycodes 7..16 map to digits 0..9. No Enter key is sent.
             var keyEvents = new List<string> { "shell", "input", "keyevent" };
@@ -1082,12 +1141,12 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 keyEvents.Add((7 + (digit - '0')).ToString());
 
             SetStatus("Sending PIN digits…");
-            var keyResult = await RunAdbForDeviceAsync(adb, _currentSerial, keyEvents);
+            var keyResult = await RunAdbForDeviceAsync(adb, serial, keyEvents);
             EnsureAdbOperationSucceeded(keyResult, "Could not inject the phone PIN key events");
 
             SetStatus($"PIN digits sent ({pin.Length} digits)");
             _lastUnlockSucceeded = true;
-            Log($"Phone PIN digit events sent to {_currentSerial} ({pin.Length} digits; no Enter key).");
+            Log($"Phone PIN digit events sent to {serial} ({pin.Length} digits; no Enter key).");
         }
         catch (Exception ex)
         {
@@ -1217,20 +1276,24 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         try
         {
-            await ScanAndConnectAsync(manual: true);
-            if (string.IsNullOrWhiteSpace(_currentSerial))
+            var serial = await GetDeviceForExplicitActionAsync();
+            if (string.IsNullOrWhiteSpace(serial))
+            {
+                MessageBox.Show("No ADB device is connected. Use Connect now, or enable Auto-connect.",
+                    "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
+            }
 
             var adb = ResolveExecutable(_settings.AdbPath, "adb.exe")
                       ?? throw new InvalidOperationException("adb.exe was not found.");
 
             var keyEvents = Enumerable.Repeat("220", 20).ToArray();
-            await RunAdbForDeviceAsync(adb, _currentSerial,
+            await RunAdbForDeviceAsync(adb, serial,
                 new[] { "shell", "input", "keyevent" }.Concat(keyEvents).ToArray());
-            await RunAdbForDeviceAsync(adb, _currentSerial, new[] { "shell", "cmd", "statusbar", "expand-settings" });
+            await RunAdbForDeviceAsync(adb, serial, new[] { "shell", "cmd", "statusbar", "expand-settings" });
             await Task.Delay(TimeSpan.FromSeconds(2));
-            await RunAdbForDeviceAsync(adb, _currentSerial, new[] { "shell", "input", "tap", "50", "50" });
-            Log($"Brightness quick action completed for {_currentSerial}.");
+            await RunAdbForDeviceAsync(adb, serial, new[] { "shell", "input", "tap", "50", "50" });
+            Log($"Brightness quick action completed for {serial}.");
         }
         catch (Exception ex)
         {
@@ -1406,10 +1469,14 @@ internal sealed class TrayApplicationContext : ApplicationContext
             if (string.Equals(text, _lastClipboardPushed, StringComparison.Ordinal))
                 return;
 
-            if (string.IsNullOrWhiteSpace(_currentSerial))
+            var serial = BeginUserAction();
+            if (string.IsNullOrWhiteSpace(serial))
+            {
+                if (!_settings.AutoConnect)
+                    return;
                 await ScanAndConnectAsync(manual: false);
-
-            var serial = _currentSerial;
+                serial = _currentSerial;
+            }
             if (string.IsNullOrWhiteSpace(serial))
                 return;
 
@@ -1602,7 +1669,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
                     _settings.AutoConnect = !_settings.AutoConnect;
                     SaveSettings();
                     if (_settings.AutoConnect)
-                        await ScanAndConnectAsync(manual: false);
+                        SetStatus("Auto-connect enabled — checks after an idle minute on the next action");
                     else
                         SetStatus("Auto-connect paused");
                     break;
@@ -2076,8 +2143,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
     protected override void ExitThreadCore()
     {
         _isDisposed = true;
-        _timer.Stop();
-        _timer.Dispose();
         _clipboardWatcher?.Dispose();
         _clipboardWatcher = null;
         StopClipboardScrcpy();
