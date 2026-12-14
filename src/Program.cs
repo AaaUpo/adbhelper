@@ -781,7 +781,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             // returned control, so the existing-transport action starts first.
             var uiContext = SynchronizationContext.Current;
             if (uiContext is not null)
-                uiContext.Post(_ => _ = CheckConnectionAfterIdleAsync(serial), null);
+                uiContext.Post(state => { _ = CheckConnectionAfterIdleAsync(serial); }, null);
             else
                 _ = CheckConnectionAfterIdleAsync(serial);
         }
