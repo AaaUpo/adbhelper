@@ -2872,7 +2872,7 @@ internal sealed class SettingsForm : Form
     private readonly NoWheelComboBox _displaySizeMode = new();
     private readonly NumericUpDown _manualDisplayWidthInput = new();
     private readonly NumericUpDown _manualDisplayHeightInput = new();
-    private readonly TextBox _cachedDisplaySizesText = new();
+    private readonly DomainUpDown _cachedDisplaySizesText = new();
     private readonly Button _clearDisplayCacheButton = new();
     private readonly TextBox _argumentsText = new();
     private readonly Button _clearPinButton = new();
@@ -2957,10 +2957,10 @@ internal sealed class SettingsForm : Form
         _pinText.PlaceholderText = _hasSavedPin
             ? "PIN saved securely — enter a new one to replace"
             : "Enter a 4–16 digit PIN";
-        _pinDelayInput.Minimum = 500;
+        _pinDelayInput.Minimum = 0;
         _pinDelayInput.Maximum = 10000;
-        _pinDelayInput.Increment = 100;
-        _pinDelayInput.Value = Math.Clamp(settings.UnlockPinDelayMs, 500, 10000);
+        _pinDelayInput.Increment = 50;
+        _pinDelayInput.Value = Math.Clamp(settings.UnlockPinDelayMs, 0, 10000);
         _pinDelayInput.TextAlign = HorizontalAlignment.Right;
 
         _displaySizeMode.DropDownStyle = ComboBoxStyle.DropDownList;
@@ -2978,13 +2978,10 @@ internal sealed class SettingsForm : Form
         ConfigureDisplaySizeInput(_manualDisplayHeightInput, settings.ManualDisplayHeight);
         _displaySizeMode.SelectedIndexChanged += (_, _) => UpdateDisplaySizeControls();
 
-        _cachedDisplaySizesText.ReadOnly = true;
-        _cachedDisplaySizesText.Multiline = true;
-        _cachedDisplaySizesText.WordWrap = false;
-        _cachedDisplaySizesText.ScrollBars = ScrollBars.Vertical;
-        _cachedDisplaySizesText.Text = FormatDisplaySizeCache(settings.UnlockDisplaySizeCache);
+        PopulateDisplaySizeCacheSelector(settings.UnlockDisplaySizeCache);
         _clearDisplayCacheButton.Text = "Clear cache";
         _clearDisplayCacheButton.Enabled = settings.UnlockDisplaySizeCache is { Count: > 0 };
+        _clearDisplayCacheButton.Height = 28;
         _clearDisplayCacheButton.Click += (_, _) => HandleClearDisplayCacheClick();
 
         _clearPinButton.Text = _hasSavedPin ? "Clear saved PIN" : "No saved PIN";
@@ -3022,12 +3019,12 @@ internal sealed class SettingsForm : Form
         _toolTip.SetToolTip(_clearPinButton,
             "Click once, then click Are you sure? within three seconds to immediately clear the saved PIN from the settings file.");
         _toolTip.SetToolTip(_pinDelayInput,
-            "How long ADB Buddy waits after the swipe before sending the PIN digits. Increase this for slower lock-screen animations.");
+            "Wait after the swipe before sending PIN digits. Set 0 to disable the wait completely.");
         _toolTip.SetToolTip(_displaySizeMode,
             "Measure and cache the display once per IPv4 address (without port), once per device serial, or use manually entered dimensions.");
         _toolTip.SetToolTip(_manualDisplayWidthInput, "Manual display width in pixels, used only in manual mode.");
         _toolTip.SetToolTip(_manualDisplayHeightInput, "Manual display height in pixels, used only in manual mode.");
-        _toolTip.SetToolTip(_cachedDisplaySizesText, "Cached dimensions are saved by IP address without ADB port, or by exact device serial.");
+        _toolTip.SetToolTip(_cachedDisplaySizesText, "Use the spinner arrows to view each cached display-size entry. Cache keys use IP without port or the exact device serial.");
         _toolTip.SetToolTip(_clearDisplayCacheButton, "Delete all cached display dimensions. The next unlock will measure the display again in cache mode.");
 
         _startupCheck.Text = "Start ADB Buddy with Windows";
@@ -3186,21 +3183,35 @@ internal sealed class SettingsForm : Form
         _manualDisplayHeightInput.Enabled = manual;
     }
 
-    private static string FormatDisplaySizeCache(Dictionary<string, string>? cache)
+    private void PopulateDisplaySizeCacheSelector(Dictionary<string, string>? cache)
     {
-        if (cache is null || cache.Count == 0)
-            return "No cached display sizes";
+        _cachedDisplaySizesText.Items.Clear();
+        var entries = cache is null
+            ? Array.Empty<string>()
+            : cache.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(pair => $"{pair.Key}    {pair.Value}")
+                .ToArray();
 
-        return string.Join(Environment.NewLine,
-            cache.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
-                .Select(pair => $"{pair.Key}  {pair.Value}"));
+        if (entries.Length == 0)
+        {
+            _cachedDisplaySizesText.Items.Add("No cached display sizes");
+            _cachedDisplaySizesText.SelectedIndex = 0;
+            _cachedDisplaySizesText.Enabled = false;
+        }
+        else
+        {
+            foreach (var entry in entries)
+                _cachedDisplaySizesText.Items.Add(entry);
+            _cachedDisplaySizesText.SelectedIndex = 0;
+            _cachedDisplaySizesText.Enabled = true;
+        }
     }
 
     private void HandleClearDisplayCacheClick()
     {
         if (_clearDisplayCacheAction())
         {
-            _cachedDisplaySizesText.Text = "No cached display sizes";
+            PopulateDisplaySizeCacheSelector(null);
             _clearDisplayCacheButton.Enabled = false;
         }
     }
@@ -3337,19 +3348,28 @@ internal sealed class SettingsForm : Form
             TextAlign = ContentAlignment.MiddleLeft,
             ForeColor = Color.FromArgb(53, 67, 84)
         };
-        _pinDelayInput.Dock = DockStyle.Left;
         _pinDelayInput.Width = 110;
-        _pinDelayInput.Margin = new Padding(3, 7, 8, 7);
+        _pinDelayInput.Margin = new Padding(0, 5, 0, 5);
+        var delayRow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Padding = new Padding(0),
+            Margin = new Padding(3, 0, 0, 0)
+        };
         var delayUnit = new Label
         {
-            Text = "milliseconds",
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.MiddleLeft,
+            Text = "ms (0 = no delay)",
+            AutoSize = true,
+            Margin = new Padding(7, 9, 0, 0),
             ForeColor = Color.FromArgb(105, 116, 130)
         };
+        delayRow.Controls.Add(_pinDelayInput);
+        delayRow.Controls.Add(delayUnit);
         fields.Controls.Add(delayLabel, 0, 5);
-        fields.Controls.Add(_pinDelayInput, 1, 5);
-        fields.Controls.Add(delayUnit, 2, 5);
+        fields.Controls.Add(delayRow, 1, 5);
+        fields.SetColumnSpan(delayRow, 2);
         _toolTip.SetToolTip(delayLabel, "Wait after swiping to the lock screen before typing the PIN.");
         _toolTip.SetToolTip(delayUnit, "Set a longer delay if your phone takes longer to display the PIN keypad.");
         connection.Controls.Add(fields);
@@ -3470,7 +3490,7 @@ internal sealed class SettingsForm : Form
         displayLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 116));
         displayLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
         displayLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-        displayLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 78));
+        displayLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
 
         var modeLabel = new Label
         {
@@ -3526,11 +3546,16 @@ internal sealed class SettingsForm : Form
         };
         _cachedDisplaySizesText.Dock = DockStyle.Fill;
         _cachedDisplaySizesText.Margin = new Padding(3, 2, 8, 2);
-        _clearDisplayCacheButton.Dock = DockStyle.Fill;
+        _clearDisplayCacheButton.Dock = DockStyle.None;
+        _clearDisplayCacheButton.Width = 108;
+        _clearDisplayCacheButton.Height = 28;
         _clearDisplayCacheButton.Margin = new Padding(0, 4, 0, 4);
+        var cacheButtons = new Panel { Dock = DockStyle.Fill };
+        _clearDisplayCacheButton.Anchor = AnchorStyles.Left | AnchorStyles.Top;
+        cacheButtons.Controls.Add(_clearDisplayCacheButton);
         displayLayout.Controls.Add(cacheLabel, 0, 2);
         displayLayout.Controls.Add(_cachedDisplaySizesText, 1, 2);
-        displayLayout.Controls.Add(_clearDisplayCacheButton, 2, 2);
+        displayLayout.Controls.Add(cacheButtons, 2, 2);
         displaySizeGroup.Controls.Add(displayLayout);
 
         UpdateDisplaySizeControls();
