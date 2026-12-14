@@ -119,6 +119,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
 {
     private static readonly TimeSpan ProcessTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan AdbCandidateTimeout = TimeSpan.FromSeconds(6);
+    private static readonly TimeSpan AdbTransportProbeTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan AdbTransportProbeCache = TimeSpan.FromSeconds(20);
     private const long MaxLogFileBytes = 128 * 1024;
     private const int MaxLogMessageCharacters = 4000;
     private const string ClipboardPackage = "com.aaaupo.adbhelper";
@@ -140,6 +142,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private bool _lastUnlockSucceeded;
     private string? _currentSerial;
     private string? _currentEndpoint;
+    private string? _lastVerifiedTransportSerial;
+    private DateTime _lastTransportVerificationUtc;
     private string? _lastClipboardPushed;
     private string? _clipboardHelperSerial;
     private string? _clipboardScrcpySerial;
@@ -330,7 +334,32 @@ internal sealed class TrayApplicationContext : ApplicationContext
             // clear offline target transports; try every advertised mDNS endpoint with
             // verification; refresh discovery once. Do not restart the ADB server,
             // because that can interrupt a working USB or unrelated transport.
-            var existing = ChooseConnectedDevice(devices);
+            var rejectedOnlineSerials = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            AdbDevice? existing = null;
+
+            while (true)
+            {
+                var possible = ChooseConnectedDevice(
+                    devices.Where(device => !rejectedOnlineSerials.Contains(device.Serial)).ToList());
+                if (possible is null)
+                    break;
+
+                if (await VerifyAdbTransportReachableAsync(adb, possible.Serial, force: manual))
+                {
+                    existing = possible;
+                    break;
+                }
+
+                Log($"ADB listed {possible.Serial} as online, but the device shell probe failed; treating the transport as stale.");
+                rejectedOnlineSerials.Add(possible.Serial);
+                if (IsNetworkSerial(possible.Serial))
+                    await DisconnectAdbEndpointAsync(adb, possible.Serial);
+
+                var refreshedDevices = await RunProcessAsync(adb,
+                    new[] { "devices", "-l" }, ProcessTimeout);
+                devices = ParseDevices(refreshedDevices.StdOut);
+            }
+
             if (existing is not null)
             {
                 SelectCurrentDevice(existing.Serial);
@@ -438,6 +467,13 @@ internal sealed class TrayApplicationContext : ApplicationContext
                             .FirstOrDefault(device => device.IsOnline
                                 && IsMatchingServiceSerial(device.Serial, service));
 
+                        if (verified is not null
+                            && !await VerifyAdbTransportReachableAsync(adb, verified.Serial, force: true))
+                        {
+                            connectReason = "ADB listed the endpoint online, but its device shell probe did not respond.";
+                            verified = null;
+                        }
+
                         if (verified is not null)
                         {
                             SelectCurrentDevice(verified.Serial);
@@ -509,6 +545,42 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
+    private async Task<bool> VerifyAdbTransportReachableAsync(string adb, string serial, bool force)
+    {
+        if (!force
+            && string.Equals(_lastVerifiedTransportSerial, serial, StringComparison.OrdinalIgnoreCase)
+            && DateTime.UtcNow - _lastTransportVerificationUtc < AdbTransportProbeCache)
+            return true;
+
+        try
+        {
+            var probe = await RunAdbForDeviceAsync(adb, serial,
+                new[] { "shell", "echo", "ADB_BUDDY_PING" }, AdbTransportProbeTimeout);
+            var reachable = probe.ExitCode == 0
+                && probe.StdOut.Contains("ADB_BUDDY_PING", StringComparison.Ordinal);
+
+            if (reachable)
+            {
+                _lastVerifiedTransportSerial = serial;
+                _lastTransportVerificationUtc = DateTime.UtcNow;
+                return true;
+            }
+
+            Log($"ADB device probe failed for {serial}: {FirstUsefulLine(probe.StdErr, probe.StdOut)}");
+        }
+        catch (Exception ex)
+        {
+            Log($"ADB device probe failed for {serial}: {ex.Message}");
+        }
+
+        if (string.Equals(_lastVerifiedTransportSerial, serial, StringComparison.OrdinalIgnoreCase))
+        {
+            _lastVerifiedTransportSerial = null;
+            _lastTransportVerificationUtc = DateTime.MinValue;
+        }
+        return false;
+    }
+
     private async Task DisconnectOfflineTargetConnectionsAsync(string adb, IReadOnlyList<AdbDevice> devices)
     {
         if (!IPAddress.TryParse(_settings.TargetIp?.Trim(), out var targetAddress)
@@ -556,6 +628,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         _currentSerial = null;
         _currentEndpoint = null;
+        _lastVerifiedTransportSerial = null;
+        _lastTransportVerificationUtc = DateTime.MinValue;
         _lastClipboardPushed = null;
         _clipboardHelperSerial = null;
         StopClipboardScrcpy();
@@ -565,6 +639,11 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         if (!string.Equals(_currentSerial, serial, StringComparison.OrdinalIgnoreCase))
         {
+            if (!string.Equals(_lastVerifiedTransportSerial, serial, StringComparison.OrdinalIgnoreCase))
+            {
+                _lastVerifiedTransportSerial = null;
+                _lastTransportVerificationUtc = DateTime.MinValue;
+            }
             _lastClipboardPushed = null;
             _clipboardHelperSerial = null;
             StopClipboardScrcpy();
@@ -1798,6 +1877,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
             lock (_logLock)
             {
+                TrimLogFileToLimit(_logFile);
+                TrimLogFileToLimit(_logFile + ".1");
+
                 if (File.Exists(_logFile)
                     && new FileInfo(_logFile).Length + entryBytes > MaxLogFileBytes)
                 {
@@ -1814,6 +1896,33 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             // Logging must never stop the tray app.
         }
+    }
+
+    private static void TrimLogFileToLimit(string path)
+    {
+        if (!File.Exists(path) || new FileInfo(path).Length <= MaxLogFileBytes)
+            return;
+
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+        var keepBytes = (int)MaxLogFileBytes;
+        stream.Position = Math.Max(0, stream.Length - keepBytes);
+
+        var buffer = new byte[keepBytes];
+        var totalRead = 0;
+        while (totalRead < keepBytes)
+        {
+            var read = stream.Read(buffer, totalRead, keepBytes - totalRead);
+            if (read == 0)
+                break;
+            totalRead += read;
+        }
+
+        var firstNewLine = Array.IndexOf(buffer, (byte)'\n', 0, totalRead);
+        var offset = firstNewLine >= 0 ? firstNewLine + 1 : 0;
+        stream.Position = 0;
+        stream.SetLength(0);
+        stream.Write(buffer, offset, totalRead - offset);
+        stream.Flush(flushToDisk: true);
     }
 
     protected override void ExitThreadCore()
