@@ -361,20 +361,26 @@ internal sealed class TrayApplicationContext : ApplicationContext
                     break;
                 case "--connect":
                     await ScanAndConnectAsync(manual: false);
-                    Program.WriteConsole(_currentSerial is null ? "No device connected." : $"Connected: {_currentSerial}");
+                    if (_currentSerial is null)
+                    {
+                        Program.WriteConsole("No device connected.");
+                        Environment.ExitCode = 1;
+                    }
+                    else
+                        Program.WriteConsole($"Connected: {_currentSerial}");
                     break;
                 case "--disconnect":
                     await DisconnectConfiguredPhoneAsync();
                     break;
                 case "--mirror":
                     await LaunchMirrorAsync();
-                    if (string.IsNullOrWhiteSpace(_currentSerial))
-                        Environment.ExitCode = 1;
-                    else
+                    if (Environment.ExitCode == 0 && !string.IsNullOrWhiteSpace(_currentSerial))
                         Program.WriteConsole("scrcpy launch requested.");
                     break;
                 case "--brightness":
                     await RunBrightnessAsync();
+                    if (Environment.ExitCode == 0)
+                        Program.WriteConsole("Brightness action completed.");
                     break;
                 case "--unlock":
                     await UnlockPhoneAsync();
@@ -406,6 +412,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         if (adb is null)
         {
             Program.WriteConsole("ADB: not found");
+            Environment.ExitCode = 1;
             return;
         }
         var result = await RunProcessAsync(adb, new[] { "devices", "-l" }, ProcessTimeout);
@@ -425,6 +432,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         if (!hasTargetIp && string.IsNullOrWhiteSpace(configuredSerial))
         {
             Program.WriteConsole("No target IP or serial is configured; refusing to disconnect unrelated Wi-Fi devices.");
+            Environment.ExitCode = 2;
             return;
         }
 
@@ -1080,8 +1088,14 @@ internal sealed class TrayApplicationContext : ApplicationContext
             var tools = ResolveScrcpyTools();
             if (tools is null)
             {
-                MessageBox.Show("scrcpy was not found. Set the path to scrcpy.exe or scrcpy-noconsole.vbs in Settings.",
-                    "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                const string message = "scrcpy was not found. Set the path to scrcpy.exe or scrcpy-noconsole.vbs in Settings.";
+                if (_commandLineArguments is not null)
+                {
+                    Program.WriteConsole(message);
+                    Environment.ExitCode = 1;
+                }
+                else
+                    MessageBox.Show(message, "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
@@ -1145,7 +1159,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
         if (string.IsNullOrWhiteSpace(_settings.EncryptedUnlockPin))
         {
             if (_commandLineArguments is not null)
+            {
                 Program.WriteConsole("No phone unlock PIN is saved. Set it in Settings first.");
+                Environment.ExitCode = 1;
+            }
             else
             {
                 MessageBox.Show("No phone unlock PIN is saved. Set it in Settings first.",
@@ -1164,6 +1181,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 if (_commandLineArguments is null)
                     MessageBox.Show("No ADB device is connected. Use Connect now, or enable Auto-connect.",
                         "ADB Buddy", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                else
+                    Environment.ExitCode = 1;
                 return;
             }
 
