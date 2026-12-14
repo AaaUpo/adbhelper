@@ -560,10 +560,20 @@ internal sealed class TrayApplicationContext : ApplicationContext
             await DisconnectOfflineTargetConnectionsAsync(adb, devices);
 
             List<DiscoveredAdbService> candidates;
+            string? configuredEndpointIp = null;
             if (!string.IsNullOrWhiteSpace(_settings.DeviceSerial)
                 && TryCreateServiceFromEndpoint(_settings.DeviceSerial.Trim(), out var configuredEndpoint))
             {
+                // A saved IP:port is tried first, but it is not the only possible
+                // port. If stale, try every mDNS endpoint advertised for that IP.
+                configuredEndpointIp = configuredEndpoint.Ip;
                 candidates = new List<DiscoveredAdbService> { configuredEndpoint };
+                foreach (var discovered in await FindTargetServicesAsync(adb, configuredEndpointIp))
+                {
+                    if (!candidates.Any(old => string.Equals(old.Endpoint, discovered.Endpoint,
+                            StringComparison.OrdinalIgnoreCase)))
+                        candidates.Add(discovered);
+                }
             }
             else
             {
@@ -596,7 +606,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             {
                 if (discoveryPass == 1)
                 {
-                    var refreshed = await FindTargetServicesAsync(adb);
+                    var refreshed = await FindTargetServicesAsync(adb, configuredEndpointIp);
                     if (!string.IsNullOrWhiteSpace(_settings.DeviceSerial)
                         && _settings.DeviceSerial.Contains("_adb-tls-connect._tcp", StringComparison.OrdinalIgnoreCase))
                     {
@@ -880,7 +890,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _currentSerial = serial;
     }
 
-    private async Task<List<DiscoveredAdbService>> FindTargetServicesAsync(string adb)
+    private async Task<List<DiscoveredAdbService>> FindTargetServicesAsync(string adb, string? targetIpOverride = null)
     {
         try
         {
@@ -891,7 +901,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 return new List<DiscoveredAdbService>();
             }
 
-            var services = FindTargetServices(result.StdOut, _settings.TargetIp);
+            var targetIp = string.IsNullOrWhiteSpace(targetIpOverride) ? _settings.TargetIp : targetIpOverride;
+            var services = FindTargetServices(result.StdOut, targetIp);
             Log($"ADB mDNS returned {services.Count} matching endpoint(s): {string.Join(", ", services.Select(service => service.Endpoint))}");
             return services;
         }
