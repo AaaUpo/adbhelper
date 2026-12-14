@@ -325,11 +325,21 @@ internal sealed class TrayApplicationContext : ApplicationContext
             if (_settings.ClipboardSyncEnabled)
             {
                 _clipboardWatcher = new ClipboardWatcher(HandleWindowsClipboardChangedAsync);
-                // Clipboard sync needs a live scrcpy clipboard channel for
-                // phone-to-PC updates. One startup discovery is allowed only
-                // when both features are enabled; there is no periodic timer.
                 if (_settings.AutoConnect)
+                {
+                    SetStatus("Clipboard sync on — connecting…");
+                    // Phone-to-PC clipboard updates need a live scrcpy channel.
+                    // This is one startup discovery, never a polling loop.
                     _ = ScanAndConnectAsync(manual: false);
+                }
+                else
+                {
+                    SetStatus("Clipboard sync on — waiting for an existing ADB connection");
+                }
+            }
+            else
+            {
+                SetStatus("Ready — waiting for an action");
             }
         }
     }
