@@ -323,7 +323,14 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             Log("ADB Buddy started.");
             if (_settings.ClipboardSyncEnabled)
+            {
                 _clipboardWatcher = new ClipboardWatcher(HandleWindowsClipboardChangedAsync);
+                // Clipboard sync needs a live scrcpy clipboard channel for
+                // phone-to-PC updates. One startup discovery is allowed only
+                // when both features are enabled; there is no periodic timer.
+                if (_settings.AutoConnect)
+                    _ = ScanAndConnectAsync(manual: false);
+            }
         }
     }
 
