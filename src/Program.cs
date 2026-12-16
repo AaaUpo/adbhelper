@@ -1253,9 +1253,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
             var keyResult = await RunAdbForDeviceAsync(adb, serial, keyEvents);
             EnsureAdbOperationSucceeded(keyResult, "Could not inject the phone PIN key events");
 
-            SetStatus($"PIN digits sent ({pin.Length} digits)");
+            SetStatus("Phone unlock completed");
             _lastUnlockSucceeded = true;
-            Log($"Phone PIN digit events sent to {serial} ({pin.Length} digits; no Enter key).");
+            Log($"Phone PIN digit events sent to {serial} (no Enter key).");
         }
         catch (Exception ex)
         {
@@ -1737,14 +1737,27 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _quickActions = new QuickActionsForm(actions);
         var cursor = Cursor.Position;
         var screen = Screen.FromPoint(cursor);
-        var workArea = screen.WorkingArea;
+        int x;
+        int y;
 
-        // Keep the existing horizontal centering. Only the vertical coordinate
-        // is anchored to the taskbar/work-area edge on this monitor.
-        var x = cursor.X - (_quickActions.Width / 2);
-        var y = TaskbarPositioning.GetWidgetTop(screen, _quickActions.Height);
-
-        x = Math.Clamp(x, workArea.Left, Math.Max(workArea.Left, workArea.Right - _quickActions.Width));
+        if (TrayOverflowPositioning.TryGetBounds(cursor, out var overflowBounds))
+        {
+            // The overflow flyout already occupies the space above the taskbar.
+            // Put the widget beside it, aligned to the clicked hidden tray icon.
+            var location = TaskbarPositioning.GetOverflowWidgetLocation(
+                screen, cursor, overflowBounds, _quickActions.Size);
+            x = location.X;
+            y = location.Y;
+        }
+        else
+        {
+            // Preserve horizontal centering for the regular notification area;
+            // compute the vertical anchor from fresh per-monitor taskbar data.
+            var monitor = TaskbarPositioning.GetMonitorBounds(screen, cursor);
+            x = cursor.X - (_quickActions.Width / 2);
+            y = TaskbarPositioning.GetWidgetTop(screen, cursor, _quickActions.Height);
+            x = Math.Clamp(x, monitor.Left, Math.Max(monitor.Left, monitor.Right - _quickActions.Width));
+        }
 
         _quickActions.FormClosed += (_, _) => _quickActions = null;
         _quickActions.Location = new Point(x, y);
@@ -1758,10 +1771,11 @@ internal sealed class TrayApplicationContext : ApplicationContext
             return;
 
         _nativeMenuOpen = true;
+        RegisterContextMenuConnectionAction();
         try
         {
             using var menu = new NativePopupMenu();
-            menu.AddDisabledItem(_statusText);
+            menu.AddDisabledItem(GetConnectionMenuStatus());
             menu.AddSeparator();
             menu.AddItem(NativePopupMenu.ConnectNow, "Connect now");
             menu.AddItem(NativePopupMenu.AutoConnect, "Auto-connect", isChecked: _settings.AutoConnect);
@@ -1778,14 +1792,29 @@ internal sealed class TrayApplicationContext : ApplicationContext
             var cursor = Cursor.Position;
             var screen = Screen.FromPoint(cursor);
             var menuHeightEstimate = SystemInformation.MenuHeight * 12;
-            var menuBottomY = TaskbarPositioning.GetMenuBottomY(screen, menuHeightEstimate);
+            var menuBottomY = TaskbarPositioning.GetMenuBottomY(screen, cursor, menuHeightEstimate);
+            var menuAnchorX = cursor.X + 6;
+            var alignMenuRight = false;
 
-            // Preserve the existing X coordinate exactly; only move the menu's Y
-            // anchor to the fixed position immediately above/below this taskbar.
+            // When the icon is inside Windows' hidden-icons flyout, place the
+            // menu beside that flyout and vertically beside the clicked icon.
+            // For the normal notification area, retain the established X position
+            // and taskbar-relative Y placement.
+            if (TrayOverflowPositioning.TryGetBounds(cursor, out var overflowBounds))
+            {
+                menuBottomY = TaskbarPositioning.GetMenuBottomNearPoint(
+                    screen, cursor, menuHeightEstimate);
+                var overflowAnchor = TaskbarPositioning.GetOverflowMenuAnchor(
+                    screen, cursor, overflowBounds, estimatedMenuWidth: 280);
+                menuAnchorX = overflowAnchor.X;
+                alignMenuRight = overflowAnchor.AlignRight;
+            }
+
             var selectedCommand = menu.TrackAt(
                 _trayMenuOwner.Handle,
-                cursor.X + 6,
-                menuBottomY);
+                menuAnchorX,
+                menuBottomY,
+                alignMenuRight);
 
             switch (selectedCommand)
             {
@@ -1831,6 +1860,31 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             _nativeMenuOpen = false;
         }
+    }
+
+    private void RegisterContextMenuConnectionAction()
+    {
+        // Opening the right-click menu is itself an ADB Buddy connection action.
+        // With Auto-connect enabled, a missing selection starts discovery; an
+        // existing selection is checked in the background only after an idle minute.
+        var serial = BeginUserAction();
+        if (string.IsNullOrWhiteSpace(serial) && _settings.AutoConnect
+            && _scanGate.CurrentCount > 0)
+        {
+            SetStatus("Looking for ADB connection…");
+            _ = ScanAndConnectAsync(manual: false);
+        }
+    }
+
+    private string GetConnectionMenuStatus()
+    {
+        var serial = _currentSerial;
+        if (string.IsNullOrWhiteSpace(serial))
+            return "Connection: no device selected";
+
+        return IsNetworkSerial(serial)
+            ? $"Selected ADB transport: {serial}"
+            : $"Selected USB transport: {serial}";
     }
 
     private void ShowSettings()
@@ -2343,7 +2397,7 @@ internal sealed class NativePopupMenu : IDisposable
 
     public void AddSeparator() => Append(MfSeparator, 0, null);
 
-    public uint TrackAt(IntPtr owner, int x, int y)
+    public uint TrackAt(IntPtr owner, int x, int y, bool alignRight = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (owner == IntPtr.Zero)
@@ -2354,8 +2408,10 @@ internal sealed class NativePopupMenu : IDisposable
         if (!SetForegroundWindow(owner) && GetForegroundWindow() != owner)
             throw new InvalidOperationException("Windows did not activate the tray menu owner.");
 
-        const uint flags = TpmRightButton | TpmBottomAlign |
-                           TpmNoNotify | TpmReturnCommand | TpmWorkArea;
+        const uint TpmRightAlign = 0x0008;
+        var flags = TpmRightButton | TpmBottomAlign |
+                    TpmNoNotify | TpmReturnCommand | TpmWorkArea |
+                    (alignRight ? TpmRightAlign : 0);
         var selected = TrackPopupMenuEx(_handle, flags, x, y, owner, IntPtr.Zero);
 
         if (!PostMessage(owner, WmNull, UIntPtr.Zero, IntPtr.Zero))
@@ -2747,10 +2803,110 @@ internal sealed class QuickActionsForm : Form
     }
 }
 
+internal static class TrayOverflowPositioning
+{
+    private const int GaRoot = 2;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+
+        public NativePoint(Point point)
+        {
+            X = point.X;
+            Y = point.Y;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+
+        public Rectangle ToRectangle() =>
+            Rectangle.FromLTRB(Left, Top, Right, Bottom);
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr WindowFromPoint(NativePoint point);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr GetAncestor(IntPtr window, uint flags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr GetParent(IntPtr window);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetWindowRect(IntPtr window, out NativeRect rectangle);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern int GetClassName(IntPtr window, StringBuilder className, int maxCount);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool IsWindowVisible(IntPtr window);
+
+    public static bool TryGetBounds(Point point, out Rectangle bounds)
+    {
+        bounds = Rectangle.Empty;
+        var child = WindowFromPoint(new NativePoint(point));
+        if (child == IntPtr.Zero)
+            return false;
+
+        // Windows 10 uses NotifyIconOverflowWindow. Windows 11's XAML taskbar
+        // uses TopLevelWindowForOverflowXamlIsland for the same hidden-icons flyout.
+        var candidates = new HashSet<IntPtr>();
+        var root = GetAncestor(child, GaRoot);
+        if (root != IntPtr.Zero)
+            candidates.Add(root);
+
+        var current = child;
+        for (var depth = 0; current != IntPtr.Zero && depth < 8; depth++)
+        {
+            candidates.Add(current);
+            current = GetParent(current);
+        }
+
+        foreach (var candidate in candidates)
+        {
+            var className = new StringBuilder(128);
+            if (GetClassName(candidate, className, className.Capacity) <= 0)
+                continue;
+
+            var name = className.ToString();
+            if (!string.Equals(name, "NotifyIconOverflowWindow", StringComparison.Ordinal)
+                && !string.Equals(name, "TopLevelWindowForOverflowXamlIsland", StringComparison.Ordinal))
+                continue;
+
+            if (!IsWindowVisible(candidate)
+                || !GetWindowRect(candidate, out var nativeBounds))
+                continue;
+
+            var candidateBounds = nativeBounds.ToRectangle();
+            if (candidateBounds.Width < 100 || candidateBounds.Height < 40
+                || !candidateBounds.Contains(point))
+                continue;
+
+            bounds = candidateBounds;
+            return true;
+        }
+
+        return false;
+    }
+}
+
 internal static class TaskbarPositioning
 {
+    private const uint AbmGetState = 0x00000004;
     private const uint AbmGetAutoHideBarEx = 0x0000000B;
-    private const int AutoHideTaskbarThickness = 48;
+    private const uint AbsAutoHide = 0x00000001;
+    private const uint MonitorDefaultToNearest = 0x00000002;
+    private const int MdtEffectiveDpi = 0;
+    private const int DefaultAutoHideTaskbarThicknessAt96Dpi = 48;
     private const int DefaultGap = 8;
 
     private enum TaskbarEdge
@@ -2764,6 +2920,19 @@ internal static class TaskbarPositioning
         AutoHideTop,
         AutoHideRight,
         AutoHideBottom
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+
+        public NativePoint(Point point)
+        {
+            X = point.X;
+            Y = point.Y;
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -2781,6 +2950,9 @@ internal static class TaskbarPositioning
             Right = rect.Right;
             Bottom = rect.Bottom;
         }
+
+        public Rectangle ToRectangle() =>
+            Rectangle.FromLTRB(Left, Top, Right, Bottom);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -2794,62 +2966,98 @@ internal static class TaskbarPositioning
         public IntPtr Parameter;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo
+    {
+        public int Size;
+        public NativeRect Monitor;
+        public NativeRect Work;
+        public uint Flags;
+    }
+
+    private delegate bool EnumWindowsCallback(IntPtr window, IntPtr parameter);
+
     [DllImport("shell32.dll", SetLastError = true)]
     private static extern IntPtr SHAppBarMessage(uint message, ref AppBarData data);
 
-    public static int GetWidgetTop(Screen screen, int widgetHeight)
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr MonitorFromPoint(NativePoint point, uint flags);
+
+    [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetWindowRect(IntPtr window, out NativeRect rectangle);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool IsWindowVisible(IntPtr window);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern int GetClassName(IntPtr window, StringBuilder className, int maxCount);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool EnumWindows(EnumWindowsCallback callback, IntPtr parameter);
+
+    [DllImport("shcore.dll", SetLastError = true)]
+    private static extern int GetDpiForMonitor(
+        IntPtr monitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    public static Rectangle GetMonitorBounds(Screen screen, Point referencePoint) =>
+        GetMonitorGeometry(screen, referencePoint).Bounds;
+
+    public static int GetWidgetTop(Screen screen, Point referencePoint, int widgetHeight)
     {
-        var bounds = screen.Bounds;
-        var work = screen.WorkingArea;
-        var edge = GetTaskbarEdge(bounds, work);
+        var (bounds, workArea, monitor) = GetMonitorGeometry(screen, referencePoint);
+        var (edge, thickness) = GetTaskbarEdge(bounds, workArea, monitor);
 
         int top;
         switch (edge)
         {
             case TaskbarEdge.Bottom:
-                top = work.Bottom - widgetHeight - DefaultGap;
+                top = workArea.Bottom - widgetHeight - DefaultGap;
                 break;
             case TaskbarEdge.Top:
-                top = work.Top + DefaultGap;
+                top = workArea.Top + DefaultGap;
                 break;
             case TaskbarEdge.AutoHideBottom:
-                top = bounds.Bottom - AutoHideTaskbarThickness - widgetHeight - DefaultGap;
+                top = bounds.Bottom - thickness - widgetHeight - DefaultGap;
                 break;
             case TaskbarEdge.AutoHideTop:
-                top = bounds.Top + AutoHideTaskbarThickness + DefaultGap;
+                top = bounds.Top + thickness + DefaultGap;
                 break;
             default:
                 // A left/right taskbar still reserves a monitor work area. Keep
                 // the popup aligned near the lower taskbar edge, away from it.
-                top = work.Bottom - widgetHeight - DefaultGap;
+                top = workArea.Bottom - widgetHeight - DefaultGap;
                 break;
         }
 
-        return Math.Clamp(top, work.Top, Math.Max(work.Top, work.Bottom - widgetHeight));
+        var clampTop = IsAutoHideEdge(edge) ? bounds.Top : workArea.Top;
+        var clampBottom = IsAutoHideEdge(edge) ? bounds.Bottom : workArea.Bottom;
+        return Math.Clamp(top, clampTop, Math.Max(clampTop, clampBottom - widgetHeight));
     }
 
-    public static int GetMenuBottomY(Screen screen, int estimatedMenuHeight)
+    public static int GetMenuBottomY(Screen screen, Point referencePoint, int estimatedMenuHeight)
     {
-        var bounds = screen.Bounds;
-        var work = screen.WorkingArea;
-        var edge = GetTaskbarEdge(bounds, work);
+        var (bounds, workArea, monitor) = GetMonitorGeometry(screen, referencePoint);
+        var (edge, thickness) = GetTaskbarEdge(bounds, workArea, monitor);
 
         int bottom;
         switch (edge)
         {
             case TaskbarEdge.Top:
                 // TrackPopupMenuEx uses TPM_BOTTOMALIGN. Offset the bottom anchor
-                // by the estimated menu height so the menu's top sits below the bar.
-                bottom = work.Top + estimatedMenuHeight + DefaultGap;
+                // by the estimated menu height so the menu starts below the bar.
+                bottom = workArea.Top + estimatedMenuHeight + DefaultGap;
                 break;
             case TaskbarEdge.AutoHideTop:
-                bottom = bounds.Top + AutoHideTaskbarThickness + estimatedMenuHeight + DefaultGap;
+                bottom = bounds.Top + thickness + estimatedMenuHeight + DefaultGap;
                 break;
             case TaskbarEdge.AutoHideBottom:
-                bottom = bounds.Bottom - AutoHideTaskbarThickness - DefaultGap;
+                bottom = bounds.Bottom - thickness - DefaultGap;
                 break;
             default:
-                bottom = work.Bottom - DefaultGap;
+                bottom = workArea.Bottom - DefaultGap;
                 break;
         }
 
@@ -2857,27 +3065,121 @@ internal static class TaskbarPositioning
             bounds.Bottom);
     }
 
-    private static TaskbarEdge GetTaskbarEdge(Rectangle monitorBounds, Rectangle workArea)
+    public static int GetMenuBottomNearPoint(Screen screen, Point referencePoint, int estimatedMenuHeight)
     {
-        // Screen.WorkingArea is monitor-specific and already excludes the normal
-        // taskbar/appbar reservation. Prefer that rather than a primary-monitor-only
-        // global taskbar rectangle.
-        if (workArea.Bottom < monitorBounds.Bottom)
-            return TaskbarEdge.Bottom;
-        if (workArea.Top > monitorBounds.Top)
-            return TaskbarEdge.Top;
-        if (workArea.Left > monitorBounds.Left)
-            return TaskbarEdge.Left;
-        if (workArea.Right < monitorBounds.Right)
-            return TaskbarEdge.Right;
-
-        return GetAutoHideTaskbarEdge(monitorBounds);
+        var bounds = GetMonitorGeometry(screen, referencePoint).Bounds;
+        var minimumBottom = bounds.Top + Math.Min(estimatedMenuHeight, bounds.Height);
+        return Math.Clamp(referencePoint.Y + estimatedMenuHeight / 2,
+            minimumBottom, bounds.Bottom);
     }
 
-    private static TaskbarEdge GetAutoHideTaskbarEdge(Rectangle monitorBounds)
+    public static Point GetOverflowWidgetLocation(
+        Screen screen, Point referencePoint, Rectangle overflowBounds, Size widgetSize)
     {
-        // ABM_GETAUTOHIDEBAREX identifies the auto-hide taskbar per monitor and edge.
-        // If no auto-hide bar exists, callers fall back to the monitor work area.
+        var bounds = GetMonitorGeometry(screen, referencePoint).Bounds;
+        const int gap = DefaultGap;
+
+        var leftSpace = overflowBounds.Left - bounds.Left;
+        var rightSpace = bounds.Right - overflowBounds.Right;
+        int x;
+        int y = referencePoint.Y - widgetSize.Height / 2;
+
+        if (leftSpace >= widgetSize.Width + gap)
+        {
+            x = overflowBounds.Left - widgetSize.Width - gap;
+        }
+        else if (rightSpace >= widgetSize.Width + gap)
+        {
+            x = overflowBounds.Right + gap;
+        }
+        else
+        {
+            x = Math.Clamp(referencePoint.X - widgetSize.Width / 2,
+                bounds.Left, Math.Max(bounds.Left, bounds.Right - widgetSize.Width));
+
+            if (overflowBounds.Top - bounds.Top >= widgetSize.Height + gap)
+                y = overflowBounds.Top - widgetSize.Height - gap;
+            else if (bounds.Bottom - overflowBounds.Bottom >= widgetSize.Height + gap)
+                y = overflowBounds.Bottom + gap;
+        }
+
+        y = Math.Clamp(y, bounds.Top + gap,
+            Math.Max(bounds.Top + gap, bounds.Bottom - widgetSize.Height - gap));
+        return new Point(x, y);
+    }
+
+    public static (int X, bool AlignRight) GetOverflowMenuAnchor(
+        Screen screen, Point referencePoint, Rectangle overflowBounds, int estimatedMenuWidth)
+    {
+        var bounds = GetMonitorGeometry(screen, referencePoint).Bounds;
+        const int gap = DefaultGap;
+
+        var leftSpace = overflowBounds.Left - bounds.Left;
+        var rightSpace = bounds.Right - overflowBounds.Right;
+
+        if (leftSpace >= estimatedMenuWidth + gap)
+            return (overflowBounds.Left - gap, true);
+
+        if (rightSpace >= estimatedMenuWidth + gap)
+            return (overflowBounds.Right + gap, false);
+
+        return (Math.Clamp(referencePoint.X + 6,
+            bounds.Left, Math.Max(bounds.Left, bounds.Right - estimatedMenuWidth)), false);
+    }
+
+    private static bool IsAutoHideEdge(TaskbarEdge edge) =>
+        edge is TaskbarEdge.AutoHideLeft or TaskbarEdge.AutoHideTop
+            or TaskbarEdge.AutoHideRight or TaskbarEdge.AutoHideBottom;
+
+    private static (Rectangle Bounds, Rectangle WorkArea, IntPtr Monitor) GetMonitorGeometry(
+        Screen fallbackScreen, Point referencePoint)
+    {
+        var monitor = MonitorFromPoint(new NativePoint(referencePoint), MonitorDefaultToNearest);
+        if (monitor != IntPtr.Zero)
+        {
+            var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+            if (GetMonitorInfo(monitor, ref info))
+            {
+                var bounds = info.Monitor.ToRectangle();
+                var workArea = info.Work.ToRectangle();
+                if (bounds.Width > 0 && bounds.Height > 0
+                    && workArea.Width > 0 && workArea.Height > 0)
+                    return (bounds, workArea, monitor);
+            }
+        }
+
+        return (fallbackScreen.Bounds, fallbackScreen.WorkingArea, monitor);
+    }
+
+    private static (TaskbarEdge Edge, int Thickness) GetTaskbarEdge(
+        Rectangle monitorBounds, Rectangle workArea, IntPtr monitor)
+    {
+        // Query the live auto-hide state before trusting the work area. Screen/
+        // work-area data can briefly lag Explorer after login or resume from sleep.
+        var autoHide = GetAutoHideTaskbarEdge(monitorBounds, monitor);
+        if (IsAutoHideEdge(autoHide.Edge))
+            return autoHide;
+
+        if (workArea.Bottom < monitorBounds.Bottom)
+            return (TaskbarEdge.Bottom, 0);
+        if (workArea.Top > monitorBounds.Top)
+            return (TaskbarEdge.Top, 0);
+        if (workArea.Left > monitorBounds.Left)
+            return (TaskbarEdge.Left, 0);
+        if (workArea.Right < monitorBounds.Right)
+            return (TaskbarEdge.Right, 0);
+
+        return (TaskbarEdge.None, 0);
+    }
+
+    private static (TaskbarEdge Edge, int Thickness) GetAutoHideTaskbarEdge(
+        Rectangle monitorBounds, IntPtr monitor)
+    {
+        var stateData = new AppBarData { Size = Marshal.SizeOf<AppBarData>() };
+        var state = unchecked((uint)SHAppBarMessage(AbmGetState, ref stateData).ToInt64());
+        if ((state & AbsAutoHide) == 0)
+            return (TaskbarEdge.None, 0);
+
         var edges = new[]
         {
             TaskbarEdge.AutoHideLeft,
@@ -2886,9 +3188,12 @@ internal static class TaskbarPositioning
             TaskbarEdge.AutoHideBottom
         };
 
-        for (uint edge = 0; edge < edges.Length; edge++)
+        // Explorer can take a moment to restore its appbar registration after
+        // resume. Retry only when Windows reports auto-hide is enabled, so normal
+        // taskbar positioning does not incur a delay.
+        for (var attempt = 0; attempt < 3; attempt++)
         {
-            try
+            for (uint edge = 0; edge < edges.Length; edge++)
             {
                 var data = new AppBarData
                 {
@@ -2896,23 +3201,128 @@ internal static class TaskbarPositioning
                     Edge = edge,
                     MonitorRect = new NativeRect(monitorBounds)
                 };
-                if (SHAppBarMessage(AbmGetAutoHideBarEx, ref data) != IntPtr.Zero)
-                    return edges[edge];
+
+                var taskbarWindow = SHAppBarMessage(AbmGetAutoHideBarEx, ref data);
+                if (taskbarWindow != IntPtr.Zero)
+                {
+                    var thickness = GetAutoHideTaskbarThickness(
+                        taskbarWindow, edges[edge], monitor);
+                    return (edges[edge], thickness);
+                }
             }
-            catch (DllNotFoundException)
-            {
-                return TaskbarEdge.None;
-            }
-            catch (EntryPointNotFoundException)
-            {
-                return TaskbarEdge.None;
-            }
+
+            if (attempt < 2)
+                Thread.Sleep(40);
         }
 
-        return TaskbarEdge.None;
+        // If Explorer has not restored the appbar registration yet, infer the
+        // edge from its taskbar window rectangle instead of silently treating the
+        // full monitor as an ordinary work area.
+        var fallback = GuessAutoHideTaskbarEdge(monitorBounds, monitor);
+        return fallback.Edge != TaskbarEdge.None
+            ? fallback
+            : (TaskbarEdge.AutoHideBottom, GetDefaultAutoHideThickness(monitor));
+    }
+
+    private static (TaskbarEdge Edge, int Thickness) GuessAutoHideTaskbarEdge(
+        Rectangle monitorBounds, IntPtr monitor)
+    {
+        var bestEdge = TaskbarEdge.None;
+        var bestThickness = GetDefaultAutoHideThickness(monitor);
+        var bestDistance = int.MaxValue;
+
+        EnumWindows((window, _) =>
+        {
+            if (!IsWindowVisible(window))
+                return true;
+
+            var className = new StringBuilder(64);
+            if (GetClassName(window, className, className.Capacity) <= 0)
+                return true;
+
+            var name = className.ToString();
+            if (!string.Equals(name, "Shell_TrayWnd", StringComparison.Ordinal)
+                && !string.Equals(name, "Shell_SecondaryTrayWnd", StringComparison.Ordinal))
+                return true;
+
+            if (!GetWindowRect(window, out var nativeRect))
+                return true;
+
+            var rect = nativeRect.ToRectangle();
+            var overlapX = Math.Max(0, Math.Min(rect.Right, monitorBounds.Right)
+                - Math.Max(rect.Left, monitorBounds.Left));
+            var overlapY = Math.Max(0, Math.Min(rect.Bottom, monitorBounds.Bottom)
+                - Math.Max(rect.Top, monitorBounds.Top));
+
+            var candidates = new[]
+            {
+                (Edge: TaskbarEdge.AutoHideLeft, Distance: Math.Abs(rect.Right - monitorBounds.Left),
+                    Thickness: rect.Width, OrthogonalOverlap: overlapY),
+                (Edge: TaskbarEdge.AutoHideTop, Distance: Math.Abs(rect.Bottom - monitorBounds.Top),
+                    Thickness: rect.Height, OrthogonalOverlap: overlapX),
+                (Edge: TaskbarEdge.AutoHideRight, Distance: Math.Abs(rect.Left - monitorBounds.Right),
+                    Thickness: rect.Width, OrthogonalOverlap: overlapY),
+                (Edge: TaskbarEdge.AutoHideBottom, Distance: Math.Abs(rect.Top - monitorBounds.Bottom),
+                    Thickness: rect.Height, OrthogonalOverlap: overlapX)
+            };
+
+            foreach (var candidate in candidates)
+            {
+                if (candidate.OrthogonalOverlap < Math.Min(160,
+                        candidate.Edge is TaskbarEdge.AutoHideLeft or TaskbarEdge.AutoHideRight
+                            ? monitorBounds.Height / 3 : monitorBounds.Width / 3))
+                    continue;
+
+                if (candidate.Distance >= bestDistance || candidate.Distance > 180)
+                    continue;
+
+                bestDistance = candidate.Distance;
+                bestEdge = candidate.Edge;
+                if (candidate.Thickness is >= 24 and <= 160)
+                    bestThickness = candidate.Thickness;
+            }
+
+            return true;
+        }, IntPtr.Zero);
+
+        return (bestEdge, bestThickness);
+    }
+
+    private static int GetAutoHideTaskbarThickness(
+        IntPtr taskbarWindow, TaskbarEdge edge, IntPtr monitor)
+    {
+        if (GetWindowRect(taskbarWindow, out var nativeRect))
+        {
+            var rect = nativeRect.ToRectangle();
+            var measured = edge is TaskbarEdge.AutoHideLeft or TaskbarEdge.AutoHideRight
+                ? rect.Width : rect.Height;
+            if (measured is >= 24 and <= 160)
+                return measured;
+        }
+
+        return GetDefaultAutoHideThickness(monitor);
+    }
+
+    private static int GetDefaultAutoHideThickness(IntPtr monitor)
+    {
+        try
+        {
+            if (monitor != IntPtr.Zero
+                && GetDpiForMonitor(monitor, MdtEffectiveDpi, out _, out var dpiY) == 0
+                && dpiY > 0)
+                return Math.Max(24, (int)Math.Round(
+                    DefaultAutoHideTaskbarThicknessAt96Dpi * dpiY / 96.0));
+        }
+        catch (DllNotFoundException)
+        {
+        }
+        catch (EntryPointNotFoundException)
+        {
+        }
+
+        return DefaultAutoHideTaskbarThicknessAt96Dpi;
     }
 }
-
 internal sealed class NoWheelComboBox : ComboBox
 {
     private const int WmMouseWheel = 0x020A;
@@ -2928,7 +3338,7 @@ internal sealed class NoWheelComboBox : ComboBox
 
 internal sealed class SettingsForm : Form
 {
-    private const string AppVersion = "ver9";
+    private const string AppVersion = "ver10";
 
     private readonly TextBox _ipText = new();
     private readonly TextBox _serialText = new();
