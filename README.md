@@ -2,7 +2,7 @@
 
 ADB Buddy is a small Windows tray app for connecting to an Android phone with ADB, opening scrcpy, and synchronizing text clipboard contents in both directions.
 
-The app reuses an existing ADB device connection first. That includes USB connections and existing Wi-Fi connections such as 192.168.1.141:5555. It only tries the current Wireless debugging mDNS endpoint when no suitable ADB device is already connected.
+The app reuses an existing ADB device connection first. That includes USB connections and existing Wi-Fi connections such as 192.168.1.141:5555. If none is online, it discovers matching Wireless debugging mDNS endpoints for the configured phone IP, tries distinct endpoints one by one, refreshes discovery once if needed, and verifies the selected transport.
 
 ## Requirements
 
@@ -89,7 +89,7 @@ Make sure scrcpy-noconsole.vbs is in the same folder as scrcpy.exe. You can also
   - With Auto-connect **off**, the action may run adb devices -l to reuse a transport that ADB already reports online. It does not run mDNS discovery, issue adb connect, or try to reconnect a missing transport. If no already-online device exists, the action stops and reports that no device is selected.
   - Turning Auto-connect on or off only changes the setting; it does not itself run a connection scan. Connect now is the explicit always-scan command.
 - **Connection actions** are the user actions that enter that connection logic:
-  1. Right-clicking the tray icon to open the context menu. This now counts as a connection action. With Auto-connect on and no selected device, it starts discovery without delaying the menu. With an existing selected device, it triggers the idle health check only when the previous connection action was at least 60 seconds ago.
+  1. Right-clicking the tray icon to open the context menu. This now counts as a connection action. With Auto-connect on and no selected device, it starts discovery without delaying the menu. With an existing selected device, it triggers the idle health check only when the previous connection action was at least 60 seconds ago. With Auto-connect off, opening the menu itself does not scan or reconnect.
   2. Pressing **Brightness**, **Start scrcpy mirror**, or **Unlock phone** in the left-click widget or right-click menu.
   3. A Windows clipboard text change while Clipboard sync is enabled. The watcher debounces changes, ignores empty/oversized text and duplicate text already sent, and then uses the same connection logic before sending it to Android.
   4. Choosing **Connect now**, or running AdbBuddy.exe --connect. These explicitly start discovery/recovery even if Auto-connect is off.
