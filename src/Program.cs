@@ -1883,8 +1883,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
             return "Connection: no device selected";
 
         return IsNetworkSerial(serial)
-            ? $"Connected: {serial}"
-            : $"Connected by USB: {serial}";
+            ? $"Selected ADB transport: {serial}"
+            : $"Selected USB transport: {serial}";
     }
 
     private void ShowSettings()
