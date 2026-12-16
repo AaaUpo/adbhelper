@@ -2983,7 +2983,7 @@ internal static class TaskbarPositioning
     [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr MonitorFromPoint(NativePoint point, uint flags);
 
-    [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
 
     [DllImport("user32.dll", SetLastError = true)]
